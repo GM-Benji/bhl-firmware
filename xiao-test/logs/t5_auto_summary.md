@@ -1,6 +1,6 @@
 # T5 automated run, 2026-12-05 ~19:15 (raw: t5_auto.csv)
-Hotspot OFIARA_TEST (BSSID f2:4b:cb:54:67:04) on ch 1, found by `find` on its real channel. BLE phone OFIARA1
-(addr 5d:af:c7:c4:51:cb, nRF Connect "low latency"). Both next to the antenna. ~22 s per phase, active BLE scan.
+Hotspot OFIARA_TEST (BSSID f2:4b:cb:xx:xx:xx) on ch 1, found by `find` on its real channel. BLE phone OFIARA1
+(addr 5d:af:c7:xx:xx:xx, nRF Connect "low latency"). Both next to the antenna. ~22 s per phase, active BLE scan.
 
 | phase | s | all Wi-Fi/s | hotspot/s | hotspot RSSI | missed beacons/s | OFIARA1 adv/s | s with 0 OFIARA1 | OFIARA1 RSSI | all BLE/s |
 |---|---|---|---|---|---|---|---|---|---|

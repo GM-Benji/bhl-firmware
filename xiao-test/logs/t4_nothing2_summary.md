@@ -1,9 +1,9 @@
 # T4 SoftAP + captive portal, Nothing Phone 2 (Android), 2026-12-05 20:19-20:28 (raw: t4_nothing2.csv)
 Board: XIAO ESP32S3 + FPC, `ap` mode, SSID SOS_RATOWNICY (open, ch 6), sniffer on, autolock on the station that joins. Phone ~1-3 m.
 
-- First join 20:20:36 with a random MAC 52:59:2f:c5:49:72 (flagged). The portal request came in the same second, i.e. **captive portal
+- First join 20:20:36 with a random MAC 52:59:2f:xx:xx:xx (flagged). The portal request came in the same second, i.e. **captive portal
   opened automatically** on Android, and pings started 2 s later.
-- Rejoin after "Use device MAC": real MAC 3c:b0:ed:2b:6d:5d at 20:23:03, autolock re-locked to it. The old random entry stayed in
+- Rejoin after "Use device MAC": real MAC 3c:b0:ed:xx:xx:xx at 20:23:03, autolock re-locked to it. The old random entry stayed in
   the AP station list (stale, RSSI frozen) until it timed out. No "station left" event for either during the test.
 
 | step | s | phone frames/s avg | median | min-max | seconds with 0 frames | RSSI median |

@@ -1,5 +1,5 @@
 # T4b: AP-side ping wakes a screen-off phone, Nothing Phone 2, 2026-12-05 20:40-20:46 (raw: t4_ping2.csv)
-Phone joined SOS_RATOWNICY (reconnected manually after the board reset) with its real MAC 3c:b0:ed:2b:6d:5d, IP 192.168.4.2 via the
+Phone joined SOS_RATOWNICY (reconnected manually after the board reset) with its real MAC 3c:b0:ed:xx:xx:xx, IP 192.168.4.2 via the
 board's DHCP. Screen off, phone lying still ~1-3 m from the antenna. The board toggled the ping itself (`ping <ms>` / `ping off`), 60 s per phase.
 
 | phase (screen off) | phone frames/s avg | median | min | seconds with 0 frames | longest silence | ping replies (late/lost) | RTT median |

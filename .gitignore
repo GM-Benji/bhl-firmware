@@ -1,0 +1,25 @@
+# ESP-IDF build output
+build/
+**/build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+*.bin
+*.elf
+*.map
+
+# Personal editor setup (absolute paths per machine)
+.vscode/
+.clangd
+
+# Raw serial logs contain MAC addresses of bystanders' devices: keep local, commit *_summary.md only
+**/logs/*.csv
+**/logs/*.log
+
+# Misc
+__pycache__/
+*.pyc
+.DS_Store
+*~
+*.swp

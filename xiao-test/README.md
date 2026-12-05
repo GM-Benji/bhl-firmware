@@ -1,0 +1,63 @@
+# xiao-test: one-board detection tests (bhl-project)
+
+ESP-IDF v6.1.1 firmware for one **XIAO ESP32S3 Plus with the FPC antenna on U.FL**. It covers tests T1–T6 from KB note
+`research/2026-12-05-one-of-the-esps-is-beeing-used-by-th-r12.md`. All modes are switched from the serial console, so the board doesn't need reflashing.
+
+## Build / flash
+- VS Code + ESP-IDF extension: open this folder, then run *Build, Flash and Monitor* (port `/dev/ttyACM0`, target esp32s3; settings in `.vscode/`).
+- Shell: `source ~/.espressif/tools/activate_idf_v6.1.1.sh && idf.py -p /dev/ttyACM0 flash monitor`
+
+## Talking to it
+- `idf.py monitor` works. Type commands and press Enter (`help` lists them).
+- To log to CSV: `~/.espressif/tools/python/v6.1.1/venv/bin/python tools/term.py -l logs/<test>.csv`
+  (interactive). Scripted example: `... tools/term.py -l logs/t5.csv -c sniff -c "ble on" -t 60`.
+  Opening the port resets the board, and `term.py` waits for boot before it sends anything.
+- Boot state: `sniff` mode on ch 6, auto-lock on the SSID `OFIARA_TEST`, BLE off, verbose 1.
+- The LED (GPIO21) toggles on every target frame or advert, so you can see the lock without a laptop.
+
+## Output lines (first field = type)
+| Type | Fields |
+|---|---|
+| `S` (every 1 s) | ms, mode, ch, wifi_fps, mgmt, data, tgt_fps, tgt_med, tgt_p25, tgt_p75, tgt_seq_gaps, tgt_dups, ble_aps, ble_tgt_aps, ble_tgt_med, http_hits, http_pings, qdrops, heap |
+| `F` | ms, frame type (BCN/PRQ/PRS/DATA/QOS/...), addr2, seq, rssi, ch (listening), ssid, ds_ch (channel the AP announces), len. Target frames at v1, all at v2 |
+| `P` (probe mode) | ms, addr2, random(1 = locally administered), rssi, ch, seq, probed ssid |
+| `U` (probe, every 10 s) | ms, window_ms, unique MACs, random, global, probes, table size, overflow |
+| `B` | ms, BLE addr, addr type, rssi, name. Target adverts at v1, all at v2 |
+| `BT` (`bletop`) | addr, addr type, max_rssi, last_rssi, count, seconds since last seen, name |
+| `M` | ms, label, n, median, p25, p75, min, max, elapsed_ms |
+| `I` / `E` / `#` | info / error / CSV header |
+
+## Test procedures
+- **T1/T2 hotspot target.** Turn on the demo phone hotspot `OFIARA_TEST`, then run `find`: the board hops ch 1–13, locks the BSSID and moves to the
+  channel the beacon *announces*. A strong hotspot is also heard on neighbouring channels, at only ~3 frames/s.
+  If you see `WARNING ... only leakage heard`, run `find` again.
+  Read `tgt_fps`, the median and IQR from `S`. Then run `meas 1m 30`, `meas 3m 30` and `meas 5m 30` at those distances.
+  `tgt_seq_gaps` counts frames the board missed (the phone sent them but we didn't receive them).
+- **T3 random MACs.** Run `probe`, then optionally `rssimin -50` and hold the team phone next to the board. Turn its screen off and on and watch the `P` lines (the probed
+  SSIDs help identify the phone). `macs` dumps every address with count, first/last seen and lifetime.
+  Add stable MACs (team hotspots, laptops) with `ignore add <mac>`. The list is saved in flash.
+- **T4 SOS network.** Run `ap` (SSID `SOS_RATOWNICY`, open, captive portal at 192.168.4.1). Join from the phone. Turn off Private/random
+  MAC for this SSID first, otherwise an `I` line warns about a RANDOM MAC. The station is locked automatically as the target.
+  Compare `tgt_fps` with the portal page open (polling every 200 ms, `http_pings` ~5/s) and with polling OFF (button on the page) or the screen off.
+  Test Android and iOS.
+  **`ping 200`** (ap mode) makes the board ping the target station every 200 ms. The IP comes from the board's DHCP, automatically on join.
+  A screen-off phone then keeps answering (2026-12-05: ~42-47 frames/s vs 0 with silences of 20+ s without ping). `ping off` stops it.
+  The S line has 3 extra columns: ping_ok, ping_timeout, ping_rtt_ms.
+- **T5 BLE + coexistence.** Android phone, nRF Connect → Advertiser: **Legacy** advertising (not extended), 1M PHY, add a
+  *Complete Local Name* record. The name is the phone's Bluetooth name (system settings), e.g. `OFIARA1`. Start it.
+  On the board: `off`, `ble on`, hold the phone next to the board, `bletop`. The phone should be at the top with its name.
+  If its name isn't there, the advert carries no name (fix that in nRF Connect). Then `blename <part of that name>` (case-insensitive) and
+  `B` lines + `ble_tgt_aps` appear. After that: `sniff` (both together) and tune `blescan <itvl_ms> <win_ms>`.
+  Compare `wifi_fps`/`tgt_fps`, `ble_aps` and `ble_tgt_aps`.
+  The scan is **active** by default (names usually arrive only in scan responses). The board remembers the name per address, so all adverts
+  from that address count as the target. `bleactive off` = passive.
+- **T6 reflector.** Lock the hotspot target, then run `meas front 30`, `meas back 30` and `meas none 30`, plus one `meas pos35 30`-style label per 5 mm FPC step.
+
+## Results measured on 2026-12-05 (bench, ch 6, XIAO + FPC, hackathon hall)
+- Sniffer alone: 280–345 frames/s, no queue drops.
+- Continuous BLE scan + sniffer: Wi-Fi collapses to **3–9 frames/s**, no resets (`logs/coex_duty.csv`).
+  BLE 50 % duty (100/50 ms): Wi-Fi 115–180/s, BLE 160–225 adverts/s. BLE 10 % (300/30): Wi-Fi 215–285/s, BLE 25–45/s.
+  BLE 3 % (1000/30): Wi-Fi 250–380/s, BLE 10–16/s.
+- Probe mode: 22 unique probing MACs in the first 10 s window, 17 of them randomized, 9 in the next window.
+- Hotspot lock on a bystander phone hotspot (~-46 dBm at a few m): only ~7 of 10 beacons/s at first. That was the old `find` bug (it locked onto a neighbouring channel). On the real channel: 12-20 target frames/s, ~0 missed.
+- SoftAP `SOS_RATOWNICY` + sniffer runs (200–320 frames/s). No phone joined yet (not verified).

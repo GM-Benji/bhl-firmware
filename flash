@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Build and flash a branch of this repo onto a XIAO ESP32S3.
+#
+#   ./flash -l                     list branches you can flash
+#   ./flash -b reflector-tune      flash that branch (board found automatically)
+#   ./flash -b main -p 17:bc       pick the board by the end of its MAC (or -p /dev/ttyACM1)
+#   ./flash -b main -m             open the serial monitor after flashing (Ctrl+] to quit)
+#
+# Each branch other than the one checked out is built in its own folder (.flash-worktrees/<branch>),
+# so your working copy is never switched or touched, and every branch keeps its own sdkconfig.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")" && pwd)"
+PROJECT=xiao-test
+IDF_ACTIVATE="$HOME/.espressif/tools/activate_idf_v6.1.1.sh"
+BRANCH="" PORT="" MONITOR=0 LIST=0
+
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while getopts "b:p:mlh" o; do
+  case $o in
+    b) BRANCH=$OPTARG ;;
+    p) PORT=$OPTARG ;;
+    m) MONITOR=1 ;;
+    l) LIST=1 ;;
+    h) usage ;;
+    *) usage 1 ;;
+  esac
+done
+
+cd "$REPO"
+git fetch -q origin --prune 2>/dev/null || echo "(offline: using the branches already downloaded)"
+
+list_branches() {
+  echo "Branches you can flash:"
+  git for-each-ref --format='%(refname:lstrip=3)|%(committerdate:short)|%(contents:subject)' refs/remotes/origin |
+    grep -v '^HEAD|' | while IFS='|' read -r b d s; do
+      printf "  %-18s %s  %s\n" "$b" "$d" "$s"
+    done
+  echo "Checked out here: $(git branch --show-current)"
+}
+
+if [[ $LIST == 1 || -z $BRANCH ]]; then
+  list_branches
+  [[ -z $BRANCH ]] && echo -e "\nUse: ./flash -b <branch>   (./flash -h for help)"
+  exit 0
+fi
+
+git rev-parse -q --verify "origin/$BRANCH" >/dev/null || { echo "No branch '$BRANCH'."; list_branches; exit 1; }
+
+# ---- pick the board ----------------------------------------------------------
+boards=()
+for d in /dev/ttyACM* /dev/ttyUSB*; do
+  [[ -e $d ]] || continue
+  mac=$(udevadm info -q property -n "$d" 2>/dev/null | sed -n 's/^ID_SERIAL_SHORT=//p')
+  boards+=("$d ${mac:-?}")
+done
+if [[ -n $PORT && $PORT != /dev/* ]]; then             # MAC suffix given
+  want=${PORT,,}
+  PORT=""
+  for x in "${boards[@]}"; do [[ ${x,,} == *"$want" ]] && PORT=${x%% *}; done
+  [[ -n $PORT ]] || { echo "No board with MAC ending '$want'. Connected:"; printf '  %s\n' "${boards[@]}"; exit 1; }
+fi
+if [[ -z $PORT ]]; then
+  if (( ${#boards[@]} == 0 )); then echo "No board connected (USB)."; exit 1; fi
+  if (( ${#boards[@]} == 1 )); then
+    PORT=${boards[0]%% *}
+  else
+    echo "Several boards connected:"
+    for i in "${!boards[@]}"; do echo "  $((i + 1))) ${boards[$i]}"; done
+    read -rp "Which one? [1-${#boards[@]}] " n
+    PORT=${boards[$((n - 1))]%% *}
+  fi
+fi
+
+# ---- get the source of the branch ------------------------------------------------
+if [[ $BRANCH == "$(git branch --show-current)" ]]; then
+  SRC="$REPO"
+  if [[ $(git rev-parse HEAD) != $(git rev-parse "origin/$BRANCH") ]]; then
+    echo "Note: your local '$BRANCH' differs from GitHub; flashing your local copy (incl. uncommitted changes)."
+  fi
+else
+  SRC="$REPO/.flash-worktrees/$BRANCH"
+  if [[ -d $SRC ]]; then
+    git -C "$SRC" checkout -q --detach "origin/$BRANCH"
+  else
+    git worktree add -q --detach "$SRC" "origin/$BRANCH"
+  fi
+fi
+
+echo "Flashing branch '$BRANCH' ($(git -C "$SRC" log -1 --format='%h %s')) to $PORT"
+# shellcheck disable=SC1090
+set +eu; source "$IDF_ACTIVATE" >/dev/null 2>&1; set -eu
+command -v idf.py >/dev/null || { echo "ESP-IDF not found ($IDF_ACTIVATE)"; exit 1; }
+cd "$SRC/$PROJECT"
+# sdkconfig.defaults changes between branches: regenerate sdkconfig when they are newer
+if [[ -f sdkconfig && sdkconfig.defaults -nt sdkconfig ]]; then rm -f sdkconfig; fi
+LOG="$SRC/$PROJECT/build-flash.log"
+echo "Building (first build of a branch takes ~2 min)..."
+if ! idf.py -p "$PORT" build flash >"$LOG" 2>&1; then
+  tail -25 "$LOG"; echo "FAILED. Full log: $LOG"; exit 1
+fi
+grep -E "^(MAC:|Hash of data verified)" "$LOG" | sort -u
+echo "Done: '$BRANCH' is on $PORT."
+if [[ $MONITOR == 1 ]]; then idf.py -p "$PORT" monitor; fi

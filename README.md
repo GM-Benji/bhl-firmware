@@ -12,3 +12,11 @@ antennas) that finds phones of people buried under rubble. The design, decisions
 2. `cd xiao-test && idf.py set-target esp32s3 && idf.py build`
 3. `idf.py -p /dev/ttyACM0 flash` (Windows: `COMx`)
 4. Talk to it: `python tools/term.py -l logs/mytest.csv` (needs pyserial), type `help`.
+
+## Flashing a branch
+```bash
+./flash -l                         # list branches
+./flash -b reflector-tune          # build + flash (board found automatically)
+./flash -b main -p 17:bc           # choose the board by MAC suffix (or -p /dev/ttyACM1); -m opens the monitor
+```
+Other branches are built in `.flash-worktrees/<branch>` so the working copy is never switched.

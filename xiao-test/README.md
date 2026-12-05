@@ -67,6 +67,8 @@ This branch boots straight into the gain test (`CONFIG_XT_BOOT_TUNE=y` in sdkcon
 `OFIARA_TEST`, locks onto it, and every 0.5 s prints
 `G,ms,n_frames,median_dbm,p25,p75,gain_db,base_dbm,chX` (median of the last 2 s; gain = median - baseline).
 The same lines go out on the **hardware UART: D6 (GPIO43) = TX, 115200 8N1** (connect adapter RX to D6, GND to GND).
+- **Guided test (recommended): `tools/reflector`** walks you through hotspot lock, baseline, every mark and front/back,
+  and measures only after you press Enter (30 frames per step). Results go to `logs/reflector_<time>.md/.csv`.
 - Live view: `python3 tools/tune.py` (USB) or `python3 tools/tune.py -p /dev/ttyUSB0` (USB-UART adapter).
   Type `base` (antenna in the reference position, e.g. without reflector), then move the antenna and type `mark 35mm` etc.
   `table` lists the marks, best first. They're also saved in `logs/tune_marks.csv`.

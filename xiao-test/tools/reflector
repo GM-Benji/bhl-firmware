@@ -1,0 +1,6 @@
+#!/bin/sh
+# Guided reflector test. Usage: tools/reflector [--size large|small] [--port /dev/ttyACM0]
+cd "$(dirname "$0")/.." || exit 1
+PY="$HOME/.espressif/tools/python/v6.1.1/venv/bin/python"
+[ -x "$PY" ] || PY=python3
+exec "$PY" tools/reflector_test.py "$@"

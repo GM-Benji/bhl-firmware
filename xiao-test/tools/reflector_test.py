@@ -29,6 +29,7 @@ ap.add_argument("--port")
 ap.add_argument("--ssid", default="OFIARA_TEST")
 ap.add_argument("--size", choices=["large", "small"])
 ap.add_argument("--positions", help="comma-separated marks in mm, overrides --size")
+ap.add_argument("--bare-only", action="store_true", help="only the baseline (antenna without reflector)")
 a = ap.parse_args()
 
 B = "\033[1m"; G_ = "\033[32m"; Y_ = "\033[33m"; R_ = "\033[31m"; C_ = "\033[36m"; N = "\033[0m"
@@ -70,7 +71,7 @@ stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 rawlog = open(f"logs/reflector_{stamp}_raw.csv", "a", buffering=1)
 
 lock = threading.Lock()
-st_ = {"target": None, "ch": None, "frames": [], "collect": False, "last_g": None, "booted": False}
+st_ = {"target": None, "ch": None, "frames": [], "collect": False, "last_g": None, "booted": False, "need_setup": True}
 stop = False
 
 
@@ -83,6 +84,7 @@ def reconnect():
         st_["target"] = None
         st_["booted"] = False
         st_["collect"] = False
+        st_["need_setup"] = True
     try:
         s.close()
     except Exception:
@@ -122,11 +124,13 @@ def reader():
             f = line.split(",")
             with lock:
                 if "xiao-test ready" in line:
-                    if st_["target"] is not None:       # board rebooted without USB dropping: re-lock before measuring
-                        st_["target"] = None
-                        st_["collect"] = False
+                    # board (re)booted: it starts quiet (no F lines) and locks the hotspot by itself, so the
+                    # script must send its setup (find + "v 1") again before the next measurement
+                    st_["target"] = None
+                    st_["collect"] = False
+                    st_["need_setup"] = True
                     st_["booted"] = True
-                elif line.startswith("I,") and "target locked" in line:
+                elif line.startswith("I,") and "target locked" in line and not st_["need_setup"]:
                     st_["target"] = line.split("target locked ")[1].split()[0]
                 elif line.startswith("I,") and "found '" in line:
                     st_["ch"] = line.split(" on ch ")[1].split()[0]
@@ -143,29 +147,32 @@ def send(cmd):
         pass   # reader thread handles the reconnect
 
 
-def wait_for_lock(t0):
-    """(Re)start the hotspot search and wait until the board has locked onto it."""
-    while not st_["booted"] and time.time() - t0 < 6:
-        time.sleep(0.1)
-    time.sleep(0.3)
-    send(f"ssid {a.ssid}")
-    send("find")
-    send("v 1")
-    spin = "|/-\\"
-    i = 0
-    while st_["target"] is None:
-        sys.stdout.write(f"\r  {spin[i % 4]} searching for '{a.ssid}' on channels 1-13 ... {int(time.time() - t0)} s ")
-        sys.stdout.flush()
-        i += 1
-        time.sleep(0.25)
-        if not st_["booted"] and time.time() - t0 > 3:       # board came back after a disconnect: start over
-            t0 = time.time()
-            while not st_["booted"] and time.time() - t0 < 6:
-                time.sleep(0.1)
-            time.sleep(0.3)
-            send(f"ssid {a.ssid}"); send("find"); send("v 1")
-        if time.time() - t0 > 60 and i % 40 == 0:
-            sys.stdout.write(f"\n  {Y_}Still not found: check the hotspot name ('{a.ssid}', exact case) and that it is 2.4 GHz.{N}\n")
+def wait_for_lock(t0=None):
+    """Send the setup (ssid, find, v 1) and wait until the board has locked onto the hotspot.
+    Starts over only if the board reboots / reconnects while searching."""
+    t_start = time.time()
+    while True:
+        tb = time.time()
+        while not st_["booted"] and time.time() - tb < 6:
+            time.sleep(0.1)
+        time.sleep(0.3)
+        with lock:
+            st_["need_setup"] = False
+            st_["target"] = None
+        send(f"ssid {a.ssid}")
+        send("find")
+        send("v 1")
+        spin = "|/-\\"
+        i = 0
+        while st_["target"] is None and not st_["need_setup"]:
+            sys.stdout.write(f"\r  {spin[i % 4]} searching for '{a.ssid}' on channels 1-13 ... {int(time.time() - t_start)} s ")
+            sys.stdout.flush()
+            i += 1
+            time.sleep(0.25)
+            if time.time() - t_start > 60 and i % 40 == 0:
+                sys.stdout.write(f"\n  {Y_}Still not found: check the hotspot name ('{a.ssid}', exact case) and that it is 2.4 GHz.{N}\n")
+        if st_["target"] is not None:
+            break
     time.sleep(1.5)
 
 
@@ -187,7 +194,7 @@ def measure(label):
         time.sleep(0.25)
         with lock:
             fr = list(st_["frames"])
-            lost = st_["target"] is None
+            lost = st_["target"] is None or st_["need_setup"]
         if lost:
             print(f"\n  {Y_}Board restarted during this measurement: press Enter to measure this step again.{N}")
             return None
@@ -202,7 +209,9 @@ def measure(label):
         st_["collect"] = False
     print()
     if len(fr) < 5:
-        print(f"  {R_}Only {len(fr)} frames from the hotspot in {MAX_S:.0f} s. Is it still on / in range? (press r to redo){N}")
+        print(f"  {R_}Only {len(fr)} frames from the hotspot in {MAX_S:.0f} s. Is it still on / in range? Press Enter to retry this step.{N}")
+        with lock:
+            st_["need_setup"] = True          # resend the setup before retrying
         return None
     fr.sort()
     return st.median(fr), fr[len(fr) // 4], fr[(3 * len(fr)) // 4], len(fr)
@@ -220,7 +229,9 @@ with lock:
 print(f"\r  {G_}Connected: hotspot {st_['target']} on channel {st_['ch']}{N}" + (f", currently {g[3]} dBm" if g and g[3] != 'nan' else "") + " " * 20)
 
 # ---- marks ----
-if a.positions:
+if a.bare_only:
+    marks = []
+elif a.positions:
     marks = [int(x) for x in a.positions.split(",")]
 else:
     size = a.size
@@ -228,7 +239,8 @@ else:
         size = {"l": "large", "s": "small", "large": "large", "small": "small"}.get(
             ask(f"\nStep 2/4  {B}Which reflector?{N}  [l]arge (walls 120x110 mm) or [s]mall (90x80 mm): "), None)
     marks = list(range(30, 76, 5)) if size == "large" else list(range(30, 56, 5))
-print(f"\n  Marks to test (antenna distance from the reflector apex/corner): {', '.join(f'{m} mm' for m in marks)}")
+if marks:
+    print(f"\n  Marks to test (antenna distance from the reflector apex/corner): {', '.join(f'{m} mm' for m in marks)}")
 print(f"  At every prompt: {B}Enter{N} = measure, {B}s{N} = skip, {B}r{N} = redo previous, {B}q{N} = finish now.")
 print(f"  Keep your hands and body away from the antenna and out of the line to the phone while it measures.")
 
@@ -236,7 +248,8 @@ steps = [("bare", f"{B}Baseline{N}: take the reflector away (or the antenna out 
                   f"long side vertical")]
 steps += [(f"{m}mm", f"Put the reflector on, open side facing the phone. Set the antenna to the {B}{C_}{m} mm{N} mark")
           for m in marks]
-steps += [("back", f"{B}Front/back check{N}: put the antenna back on the {B}BEST{N} mark, then turn the whole reflector "
+if marks:
+  steps += [("back", f"{B}Front/back check{N}: put the antenna back on the {B}BEST{N} mark, then turn the whole reflector "
                    f"{B}180 deg{N} so its back faces the phone")]
 
 res = {}
@@ -260,7 +273,7 @@ while k < len(steps):
     if c == "r" and k > 0:
         k -= 1
         continue
-    if st_["target"] is None:
+    if st_["target"] is None or st_["need_setup"]:
         print(f"  Waiting for the board to find the hotspot again...")
         wait_for_lock(time.time())
         print(f"\r\033[K  {G_}Hotspot locked again (channel {st_['ch']}).{N}")

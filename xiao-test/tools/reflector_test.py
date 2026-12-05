@@ -58,6 +58,7 @@ def open_port():
     p.port, p.baudrate, p.timeout = port, 115200, 0.2
     p.dtr = False
     p.rts = False
+    p.exclusive = True                   # keep ModemManager & co. off the port after a replug
     p.open()
     return p
 
@@ -76,21 +77,31 @@ stop = False
 def reconnect():
     """Board unplugged / reset: wait until the port is back (the board then boots and searches the hotspot again)."""
     global s
-    sys.stdout.write(f"\n  {R_}Board disconnected. Plug it back in (USB), waiting...{N}\n")
+    sys.stdout.write(f"\r\033[K  {Y_}Board disconnected (power off / unplugged). Your results so far are kept. "
+                     f"Plug it back in when ready...{N}\n")
     with lock:
         st_["target"] = None
         st_["booted"] = False
+        st_["collect"] = False
+    try:
+        s.close()
+    except Exception:
+        pass
+    time.sleep(1.0)
     while not stop:
         try:
-            s.close()
-        except Exception:
-            pass
-        try:
-            s = open_port()
-            sys.stdout.write(f"  {G_}Reconnected.{N}\n")
+            p = open_port()
+            time.sleep(0.5)
+            p.read(4096)                 # must survive one read, otherwise the device is still re-enumerating
+            s = p
+            sys.stdout.write(f"\r\033[K  {G_}Board is back. It will find the hotspot again before the next measurement.{N}\n")
             return True
         except Exception:
-            time.sleep(1)
+            try:
+                p.close()
+            except Exception:
+                pass
+            time.sleep(1.0)
     return False
 
 
@@ -111,6 +122,9 @@ def reader():
             f = line.split(",")
             with lock:
                 if "xiao-test ready" in line:
+                    if st_["target"] is not None:       # board rebooted without USB dropping: re-lock before measuring
+                        st_["target"] = None
+                        st_["collect"] = False
                     st_["booted"] = True
                 elif line.startswith("I,") and "target locked" in line:
                     st_["target"] = line.split("target locked ")[1].split()[0]
@@ -173,6 +187,10 @@ def measure(label):
         time.sleep(0.25)
         with lock:
             fr = list(st_["frames"])
+            lost = st_["target"] is None
+        if lost:
+            print(f"\n  {Y_}Board restarted during this measurement: press Enter to measure this step again.{N}")
+            return None
         el = time.time() - t0
         cur = f"{st.median(fr):6.1f} dBm" if fr else "   --    "
         bar = "#" * min(30, len(fr)) + "." * max(0, 30 - len(fr))
@@ -245,7 +263,7 @@ while k < len(steps):
     if st_["target"] is None:
         print(f"  Waiting for the board to find the hotspot again...")
         wait_for_lock(time.time())
-        print(f"  {G_}Hotspot locked again (channel {st_['ch']}).{N}")
+        print(f"\r\033[K  {G_}Hotspot locked again (channel {st_['ch']}).{N}")
     r = measure(key)
     res[key] = r
     if r:

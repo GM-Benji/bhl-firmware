@@ -17,25 +17,32 @@ safely, see below). So "gain vs bare" in the script output = gain vs the first r
 
 - Best mark 55 mm (-35.0), but 35-50 mm are within 1 dB (-36): a flat optimum from 35 to 55 mm. 30 mm is ~2 dB worse.
 - **Front/back ratio +9.5 dB** (55 mm front vs back).
-- Reflector gain vs a bare antenna: **not measured yet** (rerun with `tools/reflector --bare-only`, same phone position).
+- Reflector gain vs a bare antenna: **not measured**. The later `--bare-only` run (-50 dBm, 23:49) was only a check that the other
+  board's RF output still works, under different conditions. It must NOT be used as a baseline for this run.
 - The phone was close (signal -35...-38 dBm). Large-reflector marks above 55 mm were not tested (the run stopped at 55; reflector size not recorded).
 
 Earlier aborted run (reflector_20261205_233130_raw.csv): the board was unplugged at 23:32:13 and came back at 23:33:18. It re-locked on
 the hotspot within 1.3 s, but the script did not re-enable frame output after the reboot (script bug, fixed in tools/reflector_test.py), so
 no measurement was possible after the replug. In that run, the IMU calibration read garbage (bias -125.56 deg/s from 4 samples): flaky I2C on D4/D5 on that board.
 
-## Bare antenna baseline (run 2, 2026-12-05 23:49, raw: reflector_20261205_234912_raw.csv)
-Same phone and board position as run 1, antenna out of the reflector: **-50.0 dBm** (IQR -51..-50, 36 frames; 2 s medians -48...-51).
+## Analysis (2026-12-06): plateau means from the raw log
+The script's medians are whole dB (RSSI is an integer). Means over each steady plateau in the raw log give finer resolution
+(all target frames, beacons + probe responses; beacon-only means agree within 0.3 dB):
 
-| antenna | median | vs bare |
-|---|---|---|
-| bare | -50.0 | - |
-| reflector 30 mm | -38.0 | +12.0 dB |
-| reflector 35-50 mm | -36.0 | +14.0 dB |
-| reflector 55 mm | -35.0 | +15.0 dB |
-| reflector turned 180 deg | -44.5 | +5.5 dB |
+| antenna mark | mean dBm | ±95 % | frames | vs 55 mm |
+|---|---|---|---|---|
+| 30 mm | -37.9 | 0.12 | 262 | -2.4 dB |
+| 35 mm | -36.4 | 0.15 | 104 | -0.9 dB |
+| 40 mm | -36.4 | 0.16 | 164 | -0.8 dB |
+| 45 mm | -36.1 | 0.11 | 124 | -0.5 dB |
+| 50 mm | -35.9 | 0.12 | 129 | -0.3 dB |
+| **55 mm** | **-35.6** | 0.08 | 473 | best |
+| back (55 mm, turned 180 deg) | -44.6 | 0.26 | 195 | -9.0 dB |
 
-Caution: bare was measured in a separate session ~10 min later, after re-seating the U.FL. The back reading is 5.5 dB ABOVE bare,
-but a shadowed antenna should read below bare. So part of the +15 dB is likely a session-to-session offset (connector, exact antenna spot, room).
-The reflector clearly adds gain, and the position optimum is 35-55 mm. The gain figure needs one-session confirmation:
-`tools/reflector --positions 55` (bare -> 55 mm -> back in one run).
+- Signal rises steadily with distance from the apex: about +0.3 dB per 5 mm from 35 to 55 mm, +1.5 dB from 30 to 35 mm.
+- **55 mm is the best measured position, and it is the last mark of the small holder**, so the true peak may be slightly beyond it.
+  This matches corner-reflector theory: for a 90 deg corner, maximum gain is near 0.5 lambda from the apex
+  (lambda = 124 mm at 2.412 GHz, so ~62 mm), with a broad optimum. 55 mm = 0.44 lambda.
+- **Recommendation: mount the antenna permanently at 55 mm.** Mounting tolerance: +-5 mm costs <= 0.3 dB. Avoid <= 30 mm (-2.4 dB).
+- Front/back: 9.0 dB. Theory says 20-30 dB for a corner reflector; the lower value is likely reflections in the room and the phone being close.
+  Worth re-measuring in the field (phone 10+ m away), because the direction finder depends on it.

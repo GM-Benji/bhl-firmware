@@ -61,3 +61,23 @@ ESP-IDF v6.1.1 firmware for one **XIAO ESP32S3 Plus with the FPC antenna on U.FL
 - Probe mode: 22 unique probing MACs in the first 10 s window, 17 of them randomized, 9 in the next window.
 - Hotspot lock on a bystander phone hotspot (~-46 dBm at a few m): only ~7 of 10 beacons/s at first. That was the old `find` bug (it locked onto a neighbouring channel). On the real channel: 12-20 target frames/s, ~0 missed.
 - SoftAP `SOS_RATOWNICY` + sniffer runs (200–320 frames/s). No phone joined yet (not verified).
+
+## Reflector gain test (branch `reflector-tune`)
+This branch boots straight into the gain test (`CONFIG_XT_BOOT_TUNE=y` in sdkconfig.defaults): it hops channels until it sees the hotspot
+`OFIARA_TEST`, locks onto it, and every 0.5 s prints
+`G,ms,n_frames,median_dbm,p25,p75,gain_db,base_dbm,chX` (median of the last 2 s; gain = median - baseline).
+The same lines go out on the **hardware UART: D6 (GPIO43) = TX, 115200 8N1** (connect adapter RX to D6, GND to GND).
+- Live view: `python3 tools/tune.py` (USB) or `python3 tools/tune.py -p /dev/ttyUSB0` (USB-UART adapter).
+  Type `base` (antenna in the reference position, e.g. without reflector), then move the antenna and type `mark 35mm` etc.
+  `table` lists the marks, best first. They're also saved in `logs/tune_marks.csv`.
+- Procedure (pdr.md §4): hotspot fixed 3-5 m away, line of sight, nobody walking in between. `base` with no reflector, then reflector on:
+  move the FPC holder in 5 mm steps (30-75 mm large / 30-55 mm small reflector). Wait ~3 s after each move (2 s window), then `mark`.
+  Slide the holder; don't unplug the U.FL (few dozen cycles).
+- Board commands (USB console): `tune on [window_ms]`, `tune off`, `tune base [dBm|clear]`, `ssid <name>`, `find`.
+- To get the normal test firmware back: remove the last line of sdkconfig.defaults, delete `sdkconfig`, rebuild.
+
+## Two boards + IMU (added on this branch)
+- MPU-6050 on D4/D5 is auto-detected (boards without it skip it): `Y` lines (yaw/pitch/roll, 10 Hz), and yaw is appended to `F` and `M` lines.
+  `imu zero|cal|on|off`.
+- `tools/pair.py x1.csv x2.csv` pairs frames of two boards by MAC + seq and prints diff = RSSI_x1 - RSSI_x2 (and diff by yaw with `--mac`).
+- First result (antennas 12 cm apart): ~30 dB isolation, 84 % of frames paired (`logs/t7_coupling_summary.md`).

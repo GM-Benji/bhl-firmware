@@ -33,5 +33,13 @@ bool ble_scan_running(void);
 void ble_scan_params(int itvl_ms, int win_ms);
 void ble_scan_set_passive(bool passive);
 
+/* imu.c (optional MPU-6050) */
+void imu_init(void);
+bool imu_present(void);
+void imu_zero(void);
+void imu_calibrate(void);
+extern volatile bool imu_print;
+extern volatile float imu_yaw, imu_pitch, imu_roll;
+
 /* portal.c */
 void portal_start(void);

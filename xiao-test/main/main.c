@@ -27,6 +27,8 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "driver/gpio.h"
+#include "driver/uart.h"
+#include <stdarg.h>
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "ping/ping_sock.h"
@@ -260,10 +262,83 @@ static void meas_add(int8_t rssi)
     if (meas_got >= meas_n) {
         int med, p25, p75;
         pct(meas_buf, meas_got, &med, &p25, &p75);
-        printf("M,%lu,%s,%d,%d,%d,%d,%d,%d,%lu\n", (unsigned long)now_ms(), meas_label, meas_got, med, p25, p75,
-               meas_buf[0], meas_buf[meas_got - 1], (unsigned long)(now_ms() - meas_t0));
+        printf("M,%lu,%s,%d,%d,%d,%d,%d,%d,%lu,%.1f\n", (unsigned long)now_ms(), meas_label, meas_got, med, p25, p75,
+               meas_buf[0], meas_buf[meas_got - 1], (unsigned long)(now_ms() - meas_t0), imu_present() ? imu_yaw : -1.0f);
         meas_active = false;
     }
+}
+
+/* ======================= reflector tuning (gain test) =======================
+ * G line every tune_period ms: median RSSI of the target over the last tune_win ms and gain vs a baseline.
+ * Lines also go to the hardware UART (D6 = GPIO43 TX, 115200 8N1), so a USB-UART adapter can read them too. */
+#define TUNE_RING 512
+static struct { uint32_t ms; int8_t r; } tring[TUNE_RING];
+static int tring_n, tring_i;
+static volatile bool tune_on;
+static volatile int tune_win = 2000, tune_period = 500;
+static volatile bool tune_base_set, tune_base_req;
+static volatile float tune_base;
+static bool uart_ok;
+
+static void uart_mirror_init(void)
+{
+    uart_config_t c = {.baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+                       .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
+    if (uart_driver_install(UART_NUM_1, 1024, 2048, 0, NULL, 0) == ESP_OK && uart_param_config(UART_NUM_1, &c) == ESP_OK &&
+        uart_set_pin(UART_NUM_1, 43, 44, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK)
+        uart_ok = true;
+}
+
+/* print to the USB console and mirror to the hardware UART */
+static void out(const char *fmt, ...)
+{
+    char b[200];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+    if (n >= (int)sizeof(b)) n = sizeof(b) - 1;
+    fputs(b, stdout);
+    if (uart_ok) uart_write_bytes(UART_NUM_1, b, n);
+}
+
+static void tune_push(int8_t r)
+{
+    tring[tring_i].ms = now_ms();
+    tring[tring_i].r = r;
+    tring_i = (tring_i + 1) % TUNE_RING;
+    if (tring_n < TUNE_RING) tring_n++;
+}
+
+static void tune_report(void)
+{
+    static int8_t v[TUNE_RING];
+    uint32_t t = now_ms();
+    int n = 0;
+    for (int k = 0; k < tring_n; k++) {
+        int i = (tring_i - 1 - k + TUNE_RING) % TUNE_RING;
+        if (t - tring[i].ms > (uint32_t)tune_win) break;
+        v[n++] = tring[i].r;
+    }
+    if (n == 0) {
+        out("G,%lu,0,nan,nan,nan,nan,%s,ch%u%s\n", (unsigned long)t, tune_base_set ? "base" : "nobase", cur_ch,
+            target_set ? " (no frames from target)" : (hopping ? " (searching hotspot)" : " (no target)"));
+        return;
+    }
+    qsort(v, n, 1, cmp_i8);
+    /* median as float (mean of the two middle values) for 0.5 dB resolution */
+    float med = (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0f;
+    if (tune_base_req) {
+        tune_base = med;
+        tune_base_set = true;
+        tune_base_req = false;
+        out("I,%lu,tune baseline = %.1f dBm (n=%d)\n", (unsigned long)t, med, n);
+    }
+    char g[16] = "nan";
+    if (tune_base_set) snprintf(g, sizeof(g), "%+.1f", med - tune_base);
+    out("G,%lu,%d,%.1f,%d,%d,%s,%.1f,ch%u\n", (unsigned long)t, n, med, v[n / 4], v[(3 * n) / 4], g,
+        tune_base_set ? tune_base : 0.0f, cur_ch);
 }
 
 static void set_target(const uint8_t *m, const char *why)
@@ -337,6 +412,7 @@ static void handle_wifi(const ev_t *e)
         }
         if (!(e->fc1 & 0x08)) last_seq[cls] = e->seq;
         meas_add(e->rssi);
+        tune_push(e->rssi);
         static bool l;
         led(l = !l);
     }
@@ -373,8 +449,8 @@ static void handle_wifi(const ev_t *e)
 
     if ((is_tgt && verbose >= 1) || (verbose >= 2 && e->rssi >= rssi_min && !ignored(e->a2))) {
         mac_str(e->a2, m);
-        printf("F,%lu,%s,%s,%u,%d,%u,%s,%u,%u\n", (unsigned long)e->ms, ftype(e->fc0), m, e->seq, e->rssi, e->ch,
-               e->ssid_len > 0 ? e->ssid : "", e->ds_ch, e->len);
+        printf("F,%lu,%s,%s,%u,%d,%u,%s,%u,%u,%.1f\n", (unsigned long)e->ms, ftype(e->fc0), m, e->seq, e->rssi, e->ch,
+               e->ssid_len > 0 ? e->ssid : "", e->ds_ch, e->len, imu_present() ? imu_yaw : -1.0f);
     }
 }
 
@@ -481,9 +557,12 @@ static void proc_task(void *arg)
             cur_ch = cur_ch % 13 + 1;
             esp_wifi_set_channel(cur_ch, WIFI_SECOND_CHAN_NONE);
         }
+        static uint32_t t_tune;
+        if (tune_on && t - t_tune >= (uint32_t)tune_period) { t_tune = t; tune_report(); }
         if (t - t_win >= 1000) {
             t_win = t;
-            if (mode != M_OFF || ble_scan_running()) flush_window();
+            if (tune_on) memset(&win, 0, sizeof(win));          /* tune mode: only G lines */
+            else if (mode != M_OFF || ble_scan_running()) flush_window();
             else memset(&win, 0, sizeof(win));
         }
         if (mode == M_PROBE && t - win10_t0 >= 10000) flush_probe_window();
@@ -555,7 +634,16 @@ static void wifi_apply(int m)
     esp_wifi_set_promiscuous_rx_cb(sniff_cb);
     ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
     if (m != M_AP) esp_wifi_set_channel(cur_ch, WIFI_SECOND_CHAN_NONE);
-    if (m == M_AP) portal_start();
+    if (m == M_AP) {
+        portal_start();
+        uint8_t bssid[6];
+        int8_t txp = 0;
+        char bs[18];
+        esp_wifi_get_mac(WIFI_IF_AP, bssid);
+        esp_wifi_get_max_tx_power(&txp);
+        mac_str(bssid, bs);
+        printf("I,%lu,ap bssid %s max_tx_power %.2f dBm\n", (unsigned long)now_ms(), bs, txp * 0.25f);
+    }
     if (m == M_PROBE) { win10_id++; win10_t0 = now_ms(); win10_probes = 0; }
     mode = m;
     printf("I,%lu,mode %s ch %u%s%s\n", (unsigned long)now_ms(), MODE_NAME[m], cur_ch,
@@ -593,6 +681,9 @@ static const char HELP[] =
     "  target <mac> | clear               set / clear the target transmitter\n"
     "  autolock on|off                    ap mode: lock onto the station that joins\n"
     "  stalist                            stations on our SoftAP\n"
+    "  tune on [win_ms] | off             reflector gain test: G line every 0.5 s (also on UART D6, 115200)\n"
+    "  tune base [dBm|clear]              set baseline = current median (or a value); G shows gain vs it\n"
+    "  imu zero|cal|on|off                MPU-6050 (if present): zero yaw, recalibrate gyro, Y lines on/off\n"
     "  ping <ms> [ip] | ping off          ap mode: ping the target station (wakes a sleeping phone)\n"
     "  ble on|off                         passive BLE scan (combine with sniff for coexistence test)\n"
     "  blescan <itvl_ms> <win_ms>         BLE scan duty cycle (default 60 60 = continuous)\n"
@@ -612,9 +703,9 @@ static void cmd_status(void)
     char s[18] = "-";
     if (target_set) mac_str(target, s);
     printf("I,%lu,status mode=%s ch=%u hop=%d target=%s tgt_ssid=%s ap_ssid=%s ble=%d ble_name=%s v=%d "
-           "rssimin=%d ignore=%d heap=%lu\n",
+           "rssimin=%d ignore=%d imu=%d heap=%lu\n",
            (unsigned long)now_ms(), MODE_NAME[mode], cur_ch, hopping, s, tgt_ssid, ap_ssid, ble_scan_running(),
-           ble_name, verbose, rssi_min, n_ignore, (unsigned long)esp_get_free_heap_size());
+           ble_name, verbose, rssi_min, n_ignore, imu_present(), (unsigned long)esp_get_free_heap_size());
 }
 
 static void cmd_macs(void)
@@ -712,6 +803,24 @@ static void handle_cmd(char *line)
         }
         if (!sta_ip_valid) printf("I,%lu,ping armed (%d ms): starts when the target station gets its DHCP address\n", (unsigned long)now_ms(), ms);
         ping_restart();
+    } else if (!strcmp(c, "tune") && argc > 1) {
+        if (!strcmp(argv[1], "on")) {
+            if (argc > 2) tune_win = atoi(argv[2]) < 200 ? 200 : atoi(argv[2]);
+            tune_on = true;
+            out("# G,ms,n_frames_in_window,median_dbm,p25,p75,gain_db_vs_base,base_dbm,channel\n");
+            out("I,%lu,tune on, window %d ms, report every %d ms\n", (unsigned long)now_ms(), tune_win, tune_period);
+        } else if (!strcmp(argv[1], "off")) { tune_on = false; out("I,%lu,tune off\n", (unsigned long)now_ms()); }
+        else if (!strcmp(argv[1], "base")) {
+            if (argc > 2 && !strcmp(argv[2], "clear")) { tune_base_set = false; out("I,%lu,tune baseline cleared\n", (unsigned long)now_ms()); }
+            else if (argc > 2) { tune_base = atof(argv[2]); tune_base_set = true; out("I,%lu,tune baseline = %.1f dBm (manual)\n", (unsigned long)now_ms(), tune_base); }
+            else tune_base_req = true;     /* taken from the next report's median */
+        } else printf("E,usage: tune on [window_ms] | off | base [dBm|clear]\n");
+    } else if (!strcmp(c, "imu") && argc > 1) {
+        if (!imu_present()) { printf("E,no imu on this board\n"); return; }
+        if (!strcmp(argv[1], "zero")) { imu_zero(); printf("I,%lu,imu yaw zeroed\n", (unsigned long)now_ms()); }
+        else if (!strcmp(argv[1], "cal")) imu_calibrate();
+        else if (!strcmp(argv[1], "on") || !strcmp(argv[1], "off")) imu_print = !strcmp(argv[1], "on");
+        else printf("E,usage: imu zero|cal|on|off\n");
     } else if (!strcmp(c, "blescan") && argc > 2) {
         int it = atoi(argv[1]), w = atoi(argv[2]);
         if (it < 3 || it > 10000 || w < 3 || w > it) { printf("E,usage: blescan <interval_ms> <window_ms>, window<=interval\n"); return; }
@@ -738,7 +847,7 @@ static void handle_cmd(char *line)
         meas_t0 = now_ms();
         meas_active = true;
         printf("I,%lu,measuring '%s' n=%d (wifi target if set, else ble name match)\n", (unsigned long)now_ms(), meas_label, n);
-        printf("# M,ms,label,n,median,p25,p75,min,max,elapsed_ms\n");
+        printf("# M,ms,label,n,median,p25,p75,min,max,elapsed_ms,yaw\n");
     } else if (!strcmp(c, "v") && argc > 1) {
         verbose = atoi(argv[1]);
         printf("I,%lu,verbose %d\n", (unsigned long)now_ms(), verbose);
@@ -817,10 +926,21 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ASSIGNED_IP_TO_CLIENT, ip_event, NULL));
 
+    imu_init();
     xTaskCreatePinnedToCore(proc_task, "proc", 6144, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(console_task, "console", 6144, NULL, 3, NULL, 1);
 
     printf("\nI,%lu,xiao-test ready (bhl-project detection tests). Type 'help'.\n", (unsigned long)now_ms());
+    uart_mirror_init();
     wifi_apply(M_SNIFF);
+#ifdef CONFIG_XT_BOOT_TUNE
+    /* gain-test build: find the hotspot by itself and stream G lines, no commands needed */
+    verbose = 0;
+    hopping = true;
+    tune_on = true;
+    imu_print = false;
+    out("I,%lu,gain test: searching '%s', then streaming G lines (USB + UART D6 115200)\n", (unsigned long)now_ms(), tgt_ssid);
+    out("# G,ms,n_frames_in_window,median_dbm,p25,p75,gain_db_vs_base,base_dbm,channel\n");
+#endif
     cmd_status();
 }

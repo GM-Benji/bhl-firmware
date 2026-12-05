@@ -1,0 +1,5 @@
+menu "xiao-test"
+config XT_BOOT_TUNE
+    bool "Boot straight into the reflector gain test (find OFIARA_TEST, stream G lines)"
+    default n
+endmenu

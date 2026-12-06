@@ -342,10 +342,31 @@ static void tune_report(void)
 }
 
 static void set_target(const uint8_t *m, const char *why);
+static void wifi_apply(int m);
+static volatile uint8_t tgt_ch;
 
 /* ---- helpers for duo.c (all called from the processing task) ---- */
 uint8_t xt_channel(void) { return cur_ch; }
 bool xt_hopping(void) { return hopping; }
+uint8_t xt_target_ch(void) { return target_set ? tgt_ch : 0; }
+const char *xt_ble_name(void) { return ble_name; }
+void xt_set_channel(uint8_t ch)
+{
+    hopping = false;
+    cur_ch = ch;
+    if (mode != M_OFF) esp_wifi_set_channel(cur_ch, WIFI_SECOND_CHAN_NONE);
+}
+void xt_set_ble_only(bool on)
+{
+    if (on) {
+        wifi_apply(M_OFF);
+        ble_scan_params(60, 60);      /* continuous */
+    } else {
+        wifi_apply(M_SNIFF);
+        ble_scan_params(100, 10);     /* 10 % duty: Wi-Fi keeps most of the radio time */
+    }
+    ble_scan_enable(true);
+}
 bool xt_target(uint8_t *mac) { if (target_set) memcpy(mac, target, 6); return target_set; }
 void xt_follow(uint8_t ch, const uint8_t *mac)
 {
@@ -393,11 +414,15 @@ static void handle_wifi(const ev_t *e)
     char m[18];
     win.wifi++;
     if (t == 0) win.mgmt++; else if (t == 2) win.data++;
+    duo_wifi(e);
 
     /* hotspot auto-lock / channel finder */
     if (t == 0 && st == 8 && e->ssid_len >= 0 && !strcmp(e->ssid, tgt_ssid)) {
         uint8_t real = (e->ds_ch >= 1 && e->ds_ch <= 13) ? e->ds_ch : e->ch;
-        if (hopping) {
+        tgt_ch = real;
+        if (duo_role != ROLE_NONE) {
+            /* two-board scanner: the master hops on its own schedule, only remember the hotspot */
+        } else if (hopping) {
             hopping = false;
             cur_ch = real;
             esp_wifi_set_channel(cur_ch, WIFI_SECOND_CHAN_NONE);
@@ -430,7 +455,6 @@ static void handle_wifi(const ev_t *e)
         if (!(e->fc1 & 0x08)) last_seq[cls] = e->seq;
         meas_add(e->rssi);
         tune_push(e->rssi);
-        duo_frame(e);
         static bool l;
         led(l = !l);
     }
@@ -522,6 +546,7 @@ static void handle_ble(const ev_t *e)
         if (e->ssid_len > 0) strcpy(d->name, e->ssid);
     }
     const char *name = (d && d->name[0]) ? d->name : (e->ssid_len > 0 ? e->ssid : "");
+    duo_ble(e, name);
     bool is_tgt = ble_name[0] && name[0] && ci_contains(name, ble_name);
     if (is_tgt) {
         win.ble_tgt++;
@@ -958,14 +983,17 @@ void app_main(void)
     printf("\nI,%lu,xiao-test ready role=%s (bhl-project). Type 'help'.\n", (unsigned long)now_ms(), duo_role_name());
     if (duo_role == ROLE_NONE) uart_mirror_init();     /* duo builds use the UART for the board-to-board link */
     else duo_init();
-    if (duo_role == ROLE_MASTER) oled_init();
+    if (duo_role == ROLE_MASTER) { oled_init(); button_init(); }
     wifi_apply(M_SNIFF);
     if (duo_role != ROLE_NONE) {
-        /* both boards look for the hotspot by themselves; the slave then follows the master's channel/target */
+        /* normal mode: Wi-Fi on all channels (master hops, slave follows) + BLE at 10 % duty */
         verbose = 0;
-        hopping = true;
+        hopping = false;
         imu_print = false;
-        printf("I,%lu,%s: searching '%s'\n", (unsigned long)now_ms(), duo_role_name(), tgt_ssid);
+        ble_scan_params(100, 10);
+        ble_scan_enable(true);
+        printf("I,%lu,%s: normal mode, scanning all Wi-Fi channels + BLE 10%%, hotspot '%s' tracked first\n",
+               (unsigned long)now_ms(), duo_role_name(), tgt_ssid);
     }
 #ifdef CONFIG_XT_BOOT_TUNE
     /* gain-test build: find the hotspot by itself and stream G lines, no commands needed */

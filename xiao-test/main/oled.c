@@ -113,52 +113,131 @@ static void circle(int cx, int cy, int r)
     }
 }
 
-/* arrow from the centre at angle rel (deg, 0 = straight ahead/up, positive = to the left) */
-static void arrow(int cx, int cy, int r, float rel)
+static void px_set(int x, int y, bool on)
+{
+    if (x < 0 || x >= 128 || y < 0 || y >= 64) return;
+    if (on) fb[y >> 3][x] |= 1 << (y & 7);
+    else fb[y >> 3][x] &= ~(1 << (y & 7));
+}
+
+static void fill(int x, int y, int w, int h, bool on)
+{
+    for (int i = 0; i < w; i++)
+        for (int j = 0; j < h; j++) px_set(x + i, y + j, on);
+}
+
+/* polar -> screen around the radar centre: rel 0 = straight ahead (up), positive = to the left */
+#define RCX 95
+#define RCY 32
+#define RR  31
+static void polar(float rel, float r, int *x, int *y)
 {
     float a = rel * (float)M_PI / 180.0f;
-    int tx = cx - (int)lroundf(r * sinf(a)), ty = cy - (int)lroundf(r * cosf(a));
-    line(cx, cy, tx, ty);
-    for (int k = -1; k <= 1; k += 2) {
-        float b = a + k * 0.5f;
-        line(tx, ty, tx + (int)lroundf(8 * sinf(b)), ty + (int)lroundf(8 * cosf(b)));
-    }
-    line(cx + 1, cy, tx + 1, ty);
+    *x = RCX - (int)lroundf(r * sinf(a));
+    *y = RCY - (int)lroundf(r * cosf(a));
+}
+
+static float relang(const duo_view_t *v, float bearing, float yaw)
+{
+    float rel = v->mirror * (bearing - yaw);
+    return fmodf(rel + 540.0f, 360.0f) - 180.0f;
+}
+
+static float rssi_r(int rssi)          /* strong = near the centre */
+{
+    float f = (-30.0f - rssi) / 65.0f;  /* -30 dBm -> 0, -95 dBm -> 1 */
+    if (f < 0) f = 0;
+    if (f > 1) f = 1;
+    return 5 + f * (RR - 7);
 }
 
 static void draw(void)
 {
     char s[32];
+    duo_view_t v;
+    duo_get_view(&v);
     memset(fb, 0, sizeof(fb));
-    duo_view_t v = *(duo_view_t *)&duo_view;
-    if (!v.locked) {
-        text(0, 0, 1, "SEARCHING HOTSPOT");
-    } else {
-        snprintf(s, sizeof(s), "M%.0f S%.0f ch%d", v.m_med, v.s_med, v.ch);
-        text(0, 0, 1, s);
+    bool imu = imu_present();
+    float yaw = imu ? imu_yaw : 0;
+
+    /* ---- left column ---- */
+    text(0, 0, 1, v.mode == MODE_BLE ? "BLE ONLY" : "WIFI+BLE");
+    if (v.has_tgt) { snprintf(s, sizeof(s), "%.10s", v.tgt_name); text(0, 9, 1, s); }
+    else text(0, 9, 1, "no signal");
+    if (isnan(v.diff)) text(0, 19, 3, "--");
+    else { snprintf(s, sizeof(s), "%+.0f", v.diff); text(0, 19, 3, s); }
+    if (v.has_tgt) { snprintf(s, sizeof(s), "M%.0f S%.0f", v.m, v.s); text(0, 45, 1, s); }
+    if (!v.link) text(0, 55, 1, "NO LINK!");
+    else { snprintf(s, sizeof(s), "W%d B%d", v.n_wifi, v.n_ble); text(0, 55, 1, s); }
+
+    /* ---- radar: up = where the device points now ---- */
+    circle(RCX, RCY, RR);
+    for (int a = 0; a < 32; a += 2) {   /* dotted half-range ring */
+        float t = a * 2 * (float)M_PI / 32;
+        px(RCX + (int)lroundf(15 * cosf(t)), RCY + (int)lroundf(15 * sinf(t)));
     }
-    if (!v.link) text(0, 56, 1, "NO LINK TO SLAVE");
-    if (isnan(v.diff)) text(0, 18, 3, "--");
-    else { snprintf(s, sizeof(s), "%+.0f", v.diff); text(0, 18, 3, s); }
-    text(0, 44, 1, "dB diff");
-    float yaw = imu_present() ? imu_yaw : -1;
-    circle(100, 36, 22);
-    if (v.best_deg >= 0 && imu_present()) {
-        float rel = v.mirror * (v.best_deg - yaw);
-        rel = fmodf(rel + 540.0f, 360.0f) - 180.0f;
-        arrow(100, 36, 20, rel);
-        if (v.link) { snprintf(s, sizeof(s), "best%d %+.0fdB", v.best_deg, v.best_diff); text(0, 56, 1, s); }
-    } else {
-        text(97, 32, 1, "?");
-        if (v.link) text(0, 56, 1, imu_present() ? "sweep slowly 360" : "no IMU");
+    line(RCX - 2, 3, RCX, 0);           /* forward mark */
+    line(RCX + 2, 3, RCX, 0);
+    px(RCX, RCY);
+    if (!imu) text(RCX - 17, RCY + 6, 1, "no IMU");
+    else {
+        /* other devices at their best direction, distance by signal strength */
+        for (int i = 0; i < v.npts; i++) {
+            int x, y;
+            polar(relang(&v, v.pts[i].bearing, yaw), rssi_r(v.pts[i].rssi), &x, &y);
+            if (v.pts[i].kind == EV_BLE) { line(x - 1, y, x + 1, y); line(x, y - 1, x, y + 1); }   /* + = BLE */
+            else fill(x, y, 2, 2, true);                                                        /* dot = Wi-Fi */
+        }
+        /* target: signal-vs-angle outline (bigger = stronger in that direction) + arrow to the best direction */
+        float mn = 1e9f, mx = -1e9f;
+        int nb = 0;
+        for (int b = 0; b < NBIN; b++)
+            if (!isnan(v.prof[b])) { mn = fminf(mn, v.prof[b]); mx = fmaxf(mx, v.prof[b]); nb++; }
+        int px0 = 0, py0 = 0, have_prev = 0, fx = 0, fy = 0, have_first = 0;
+        for (int b = 0; b <= NBIN; b++) {
+            int bb = b % NBIN;
+            if (isnan(v.prof[bb])) { have_prev = 0; continue; }
+            float r = mx > mn ? 6 + (v.prof[bb] - mn) / (mx - mn) * (RR - 8) : RR / 2;
+            int x, y;
+            polar(relang(&v, bb * 10 + 5, yaw), r, &x, &y);
+            if (have_prev) line(px0, py0, x, y);
+            else if (b < NBIN) px(x, y);
+            if (!have_first && b < NBIN) { fx = x; fy = y; have_first = 1; }
+            px0 = x; py0 = y; have_prev = 1;
+        }
+        (void)fx; (void)fy;
+        if (v.best_deg >= 0) {
+            float rel = relang(&v, v.best_deg, yaw);
+            int x, y;
+            polar(rel, RR - 2, &x, &y);
+            line(RCX, RCY, x, y);
+            fill(x - 1, y - 1, 3, 3, true);
+        } else if (nb == 0) text(RCX - 14, RCY + 6, 1, "sweep");
+        snprintf(s, sizeof(s), "%3.0f", yaw);
+        text(110, 56, 1, s);
     }
-    if (imu_present()) { snprintf(s, sizeof(s), "%3.0f", yaw); text(110, 0, 1, s); }
+
+    /* ---- BLE device nearby: small inverted "B" in the top-right corner (normal mode) ---- */
+    if (v.mode == MODE_NORMAL && v.ble_recent > 0) {
+        fill(120, 0, 8, 9, true);
+        const uint8_t *g = font['B' - 32];
+        for (int c = 0; c < 5; c++)
+            for (int r = 0; r < 8; r++)
+                if (g[c] & (1 << r)) px_set(122 + c, 1 + r, false);
+    }
 }
 
 static void oled_task(void *arg)
 {
+    int shown_mode = -1;
     for (;;) {
-        if (want_init) { want_init = false; init_panel(); }
+        if (want_init) { want_init = false; init_panel(); shown_mode = -1; }
+        int m = duo_mode();
+        if (m != shown_mode) {           /* BLE-only mode = inverted screen (the OLED is monochrome) */
+            uint8_t c = m == MODE_BLE ? 0xA7 : 0xA6;
+            cmds(&c, 1);
+            shown_mode = m;
+        }
         draw();
         flush();
         vTaskDelay(pdMS_TO_TICKS(250));

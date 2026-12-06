@@ -48,25 +48,42 @@ void portal_start(void);
 #include "driver/i2c_master.h"
 extern i2c_master_bus_handle_t xt_i2c_bus;
 
-/* main.c helpers for duo.c */
+/* main.c helpers for duo.c (called from the processing task) */
 uint8_t xt_channel(void);
 bool xt_hopping(void);
-bool xt_target(uint8_t *mac);                       /* copies the target, returns whether one is locked */
-void xt_follow(uint8_t ch, const uint8_t *mac);     /* fixed channel (no hopping) + target, mac may be NULL */
+bool xt_target(uint8_t *mac);                       /* copies the hotspot target, returns whether one is locked */
+uint8_t xt_target_ch(void);                         /* the hotspot's channel (0 = not found yet) */
+void xt_set_channel(uint8_t ch);                    /* fixed channel, no hopping */
+void xt_set_ble_only(bool on);                      /* BLE 100 % + Wi-Fi off, or Wi-Fi sniff + BLE 10 % */
+const char *xt_ble_name(void);
+void xt_follow(uint8_t ch, const uint8_t *mac);
 
 /* duo.c: master/slave link */
 enum { ROLE_NONE, ROLE_MASTER, ROLE_SLAVE };
+enum { MODE_NORMAL = 0, MODE_BLE = 1 };
+#define NBIN 36                                     /* 10-degree direction bins */
+#define DUO_MAXPTS 40
 extern volatile int duo_role;
 const char *duo_role_name(void);
 void duo_init(void);
-void duo_frame(const ev_t *e);
+void duo_wifi(const ev_t *e);                       /* every Wi-Fi frame */
+void duo_ble(const ev_t *e, const char *name);      /* every BLE advert (name from the cache) */
 void duo_poll(uint32_t t);
 void duo_cmd(int argc, char **argv);
+void duo_button(void);
+int duo_mode(void);
+typedef struct { int16_t bearing; int8_t rssi; uint8_t kind; } duo_pt_t;
 typedef struct {
-    int ch, locked, pairs, best_deg, link, mirror;
-    float m_med, s_med, diff, best_diff;
+    int mode, link, mirror, ch, n_wifi, n_ble, ble_recent, has_tgt, tgt_kind, best_deg, npts;
+    char tgt_name[17];
+    float diff, m, s, best_diff;
+    float prof[NBIN];                               /* target: mean diff per direction bin, NAN = no data */
+    duo_pt_t pts[DUO_MAXPTS];                       /* other devices with a known direction */
 } duo_view_t;
-extern volatile duo_view_t duo_view;
+void duo_get_view(duo_view_t *v);
+
+/* button.c */
+void button_init(void);
 
 /* oled.c */
 void oled_init(void);

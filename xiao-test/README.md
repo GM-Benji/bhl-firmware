@@ -121,3 +121,10 @@ its own direction from diff vs IMU yaw. `m duo dev` prints the table (N lines). 
 - top-right inverted `B` (normal mode) = a BLE device was heard in the last 10 s: press the button for BLE-only mode
 - bottom right = heading (deg, relative to power-on), `NO LINK!` = no data from the slave
 - target: the OFIARA_TEST hotspot (normal) or a BLE device named like `blename` (default OFIARA), else the strongest device
+
+**LED bar + buzzer** (master only; LED bar 8x WS2812 on D9/GPIO8, active buzzer HW-041 on D0/GPIO1, both on +5V):
+- signal = target RSSI on the master (reflector) board, mapped from -90 dBm (1 LED, beep every 1.2 s) to -40 dBm
+  (8 LEDs, beep every 80 ms); target not heard for 3 s = LEDs off and silent
+- colour along the bar green -> red (normal) or blue -> magenta (BLE-only); the count of lit LEDs is the reading
+- `m fx` state, `m fx mute`, `m fx bri 1-255` (default 24), `m fx range -85 -45`, `m fx buz low` (if the buzzer
+  sounds when it should be quiet), `m fx test` (runs the bar up/down with beeps)

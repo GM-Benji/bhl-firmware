@@ -79,7 +79,7 @@ int duo_mode(void) { return mode; }
 typedef struct {
     uint8_t mac[6], kind, used;
     char name[17];
-    uint32_t last_ms;
+    uint32_t last_ms, m_last;           /* any board / master only */
     float m_avg, s_avg;
     int8_t mw[WBUF], sw[WBUF];
     uint8_t nm, ns;
@@ -178,7 +178,7 @@ static void push_m(node_t *n, int rssi, uint32_t t)
     }
     n->m_avg = isnan(n->m_avg) ? rssi : n->m_avg * 0.8f + rssi * 0.2f;
     n->cnt_m++;
-    n->last_ms = t;
+    n->last_ms = n->m_last = t;
 }
 
 static void push_s(node_t *n, int rssi, uint32_t t)
@@ -291,6 +291,7 @@ static void build_view(uint32_t t)
         v.tgt_kind = tgt->kind;
         strlcpy(v.tgt_name, tgt->name, sizeof(v.tgt_name));
         v.m = tgt->m_avg;
+        v.m_age = tgt->m_last ? t - tgt->m_last : 999999;
         v.s = tgt->s_avg;
         v.diff = tgt->d_last;
         uint16_t s = now_s();

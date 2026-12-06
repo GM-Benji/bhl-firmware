@@ -743,6 +743,7 @@ static const char HELP[] =
     "  ignore add <mac>|del <mac>|list|clear   ignore list (saved in flash)\n"
     "  macs                               probe-mode MAC table (lifetime of each address)\n"
     "  macs clear                         reset the table\n"
+    "  fx [mute] [bri 1-255] [range <rmin> <rmax>] [buz high|low] [test]   master LED bar + buzzer\n"
     "  status | help | reboot\n";
 
 static void cmd_status(void)
@@ -789,6 +790,7 @@ static void handle_cmd(char *line)
     else if (!strcmp(c, "status")) cmd_status();
     else if (!strcmp(c, "role")) printf("I,%lu,role %s\n", (unsigned long)now_ms(), duo_role_name());
     else if (!strcmp(c, "duo")) duo_cmd(argc, argv);
+    else if (!strcmp(c, "fx")) fx_cmd(argc, argv);
     else if (!strcmp(c, "oled") && argc > 1) oled_set_type(strcmp(argv[1], "ssd1306") != 0);
     else if (!strcmp(c, "sniff")) wifi_apply(M_SNIFF);
     else if (!strcmp(c, "probe")) wifi_apply(M_PROBE);
@@ -983,7 +985,7 @@ void app_main(void)
     printf("\nI,%lu,xiao-test ready role=%s (bhl-project). Type 'help'.\n", (unsigned long)now_ms(), duo_role_name());
     if (duo_role == ROLE_NONE) uart_mirror_init();     /* duo builds use the UART for the board-to-board link */
     else duo_init();
-    if (duo_role == ROLE_MASTER) { oled_init(); button_init(); }
+    if (duo_role == ROLE_MASTER) { oled_init(); button_init(); fx_init(); }
     wifi_apply(M_SNIFF);
     if (duo_role != ROLE_NONE) {
         /* normal mode: Wi-Fi on all channels (master hops, slave follows) + BLE at 10 % duty */

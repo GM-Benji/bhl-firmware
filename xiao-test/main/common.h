@@ -77,6 +77,7 @@ typedef struct {
     int mode, link, mirror, ch, n_wifi, n_ble, ble_recent, has_tgt, tgt_kind, best_deg, npts;
     char tgt_name[17];
     float diff, m, s, best_diff;
+    uint32_t m_age;                                 /* ms since the master last heard the target */
     float prof[NBIN];                               /* target: mean diff per direction bin, NAN = no data */
     duo_pt_t pts[DUO_MAXPTS];                       /* other devices with a known direction */
 } duo_view_t;
@@ -84,6 +85,10 @@ void duo_get_view(duo_view_t *v);
 
 /* button.c */
 void button_init(void);
+
+/* fx.c: LED bar + buzzer on the master */
+void fx_init(void);
+void fx_cmd(int argc, char **argv);
 
 /* oled.c */
 void oled_init(void);

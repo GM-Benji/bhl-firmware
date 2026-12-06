@@ -1,31 +1,43 @@
-/* Two-board link (branches master / slave).
+/* Two-board scanner (branches master / slave).
  *
- *  MASTER = XIAO with the corner reflector antenna + MPU-6050 + OLED.
+ *  MASTER = XIAO with the corner reflector antenna + MPU-6050 + OLED + button SW2 (D3).
  *  SLAVE  = XIAO with the omni reference antenna.
  *
  * Wiring (crossed UART + common GND):  master D6 (GPIO43 TX) -> slave D7 (GPIO44 RX)
  *                                      master D7 (GPIO44 RX) <- slave D6 (GPIO43 TX)
- * 460800 8N1, ASCII lines "<payload>*<XOR checksum hex>\n" (the ROM boot log on TX at reset fails the checksum).
+ * 921600 8N1, ASCII lines "<payload>*<XOR checksum hex>\n" (the ROM boot log on TX at reset fails the checksum).
  *
- *  master -> slave  C,<ch>,<target mac|->        every 1 s and on change: channel + target to follow
- *  slave -> master  R,<fc0 hex>,<seq>,<rssi>     one per target frame (retries skipped)
- *                   H,<ms>,<ch>,<locked>,<frames last s>,<boot id>   every 1 s
+ * Modes (button SW2 on the master toggles, debounced in button.c):
+ *   normal   : Wi-Fi sniffer hopping all channels in sync on both boards (the OFIARA_TEST channel every other slot)
+ *              + BLE scan at 10 % duty
+ *   BLE only : Wi-Fi off, BLE scan 100 %
  *
- * The master pairs its own target frames with the slave's by (frame type, seq): diff = rssi_master - rssi_slave - offset.
- * The reflector makes diff largest when the master points at the phone. diff is binned by IMU yaw (10 deg bins)
- * while the rescuer sweeps, and the best bin gives the direction (arrow on the OLED).
+ *  master -> slave  C,<ch>,<mode>                 at every channel hop and every 1 s
+ *  slave -> master  W,<mac hex12>,<rssi>          every Wi-Fi frame (no retries, no multicast transmitters)
+ *                   L,<mac hex12>,<rssi>          every BLE advert
+ *                   H,<ms>,<ch>,<mode>,<boot id>  every 1 s
  *
- * Debug lines on the USB console:
- *   D,ms,type,seq,m_rssi,s_rssi,diff,yaw                         master, every pair (duo v 1)
- *   X,ms,master,ch,locked,m_n,m_med,s_n,s_med,pairs,diff_med,yaw,best_deg,best_diff,link_age_ms,s_ch,s_locked,crc_err
- *   X,ms,slave,ch,locked,n,med,sent,master_age_ms,crc_err
+ * The master keeps a table of every transmitter (Wi-Fi + BLE). Every 250 ms, for each device heard by both boards,
+ * diff = median(master RSSI) - median(slave RSSI) - offset goes into a 10-degree bin of the IMU yaw.
+ * The reflector makes diff largest when the master points at the device, so the best bin = its direction.
+ *
+ * Debug lines on the USB console (master):
+ *   D,ms,kind,name,m_med,s_med,diff,yaw          target device, every pair (duo v 1)
+ *   N,ms,kind,mac,name,m_avg,s_avg,diff,best_deg,best_diff,pairs     top devices every 5 s (duo v 1) / `duo dev`
+ *   X,ms,master,ch,tgt_ok,m_n,m_avg,s_n,s_avg,pairs,diff,yaw,best_deg,best_diff,link_age_ms,s_ch,s_mode,crc_err,
+ *     mode,n_wifi,n_ble,slave_frames,pairs_all,target_name
+ * slave:
+ *   X,ms,slave,ch,mode,wifi_frames,ble_frames,sent,master_age_ms,crc_err
  */
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <ctype.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_random.h"
@@ -34,11 +46,13 @@
 #define LINK_UART UART_NUM_1
 #define LINK_TX   43           /* D6 */
 #define LINK_RX   44           /* D7 */
-#define LINK_BAUD 460800
-#define RING      64
-#define NBIN      36           /* 10 deg yaw bins */
-#define BIN_TTL   20000        /* ms: a bin older than this is forgotten */
+#define LINK_BAUD 921600
+#define NDEV      64
+#define WBUF      8
+#define BIN_TTL_S 20           /* a direction bin older than this is forgotten */
 #define LINK_TIMEOUT 3000
+#define DWELL_MS  150          /* channel hop dwell */
+#define PAIR_MS   250
 
 #if defined(CONFIG_XT_ROLE_MASTER)
 volatile int duo_role = ROLE_MASTER;
@@ -49,30 +63,44 @@ volatile int duo_role = ROLE_NONE;
 #endif
 const char *duo_role_name(void) { return duo_role == ROLE_MASTER ? "master" : duo_role == ROLE_SLAVE ? "slave" : "none"; }
 
-volatile duo_view_t duo_view;          /* snapshot for the OLED */
-
-static volatile int dv = 1;             /* 0 = X lines only, 1 = + D lines (master) / R lines (slave) */
-static volatile float offset_db;        /* subtracted from diff (antenna/board difference) */
-static volatile bool want_clear;
-static volatile int mirror = 1;         /* +1 / -1: arrow direction sign */
+static volatile int dv = 1;             /* 0 = X lines only, 1 = + D/N lines */
+static volatile float offset_db;
+static volatile bool want_clear, want_toggle, want_dump, scan_on = true;
+static volatile int want_mode = -1;
+static volatile int mirror = 1;
+static int mode;                        /* MODE_NORMAL / MODE_BLE */
 static uint32_t crc_err, boot_id;
+static SemaphoreHandle_t view_mx;
+static duo_view_t view;
 
-/* ---- master state ---- */
-typedef struct { uint32_t ms; uint16_t seq; uint8_t fc0; int8_t rssi; float yaw; bool used; } fr_t;
-static fr_t mring[RING], sring[RING];
-static int mi, si;
-static int8_t w_m[256], w_s[256];
-static float w_d[256];
-static int n_m, n_s, n_d;
-static struct { float sum; int n; uint32_t last; } bins[NBIN];
-static uint32_t s_last_ms;              /* last line from the slave */
-static int s_ch, s_locked;
-static uint32_t s_boot;
+int duo_mode(void) { return mode; }
 
-/* ---- slave state ---- */
-static uint32_t m_last_ms, sent;
-static int8_t w_r[256];
-static int n_r;
+/* ======================= device table (master) ======================= */
+typedef struct {
+    uint8_t mac[6], kind, used;
+    char name[17];
+    uint32_t last_ms;
+    float m_avg, s_avg;
+    int8_t mw[WBUF], sw[WBUF];
+    uint8_t nm, ns;
+    uint32_t m_t0, s_t0;
+    float ys, yc;                       /* yaw of master samples, circular sum */
+    float d_last;
+    uint32_t pairs;
+    uint16_t cnt_m, cnt_s;
+    float bsum[NBIN];
+    uint8_t bn[NBIN];
+    uint16_t bt[NBIN];                  /* seconds stamp of last update */
+} node_t;
+static node_t nodes[NDEV];
+static node_t *tgt;
+static uint32_t s_last_ms, s_boot, s_frames_sec, pairs_all_sec;
+static int s_ch, s_mode;
+static float td_f[64];
+static int n_tdf;
+
+/* ---- slave counters ---- */
+static uint32_t m_last_ms, sent, sl_w, sl_b;
 
 static void link_send(const char *fmt, ...)
 {
@@ -91,171 +119,372 @@ static void link_send(const char *fmt, ...)
 
 static int cmp_i8d(const void *a, const void *b) { return *(const int8_t *)a - *(const int8_t *)b; }
 static int cmp_f(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-
 static float med_i8(int8_t *v, int n)
 {
     if (!n) return NAN;
     qsort(v, n, 1, cmp_i8d);
     return (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0f;
 }
-
 static float med_f(float *v, int n)
 {
     if (!n) return NAN;
     qsort(v, n, sizeof(float), cmp_f);
     return (n % 2) ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0f;
 }
+static uint16_t now_s(void) { return (uint16_t)(now_ms() / 1000); }
 
-static const char *tname(uint8_t fc0)
+static bool ci_has(const char *hay, const char *needle)
 {
-    uint8_t t = (fc0 >> 2) & 3, st = fc0 >> 4;
-    if (t == 0) return st == 8 ? "BCN" : st == 5 ? "PRS" : st == 4 ? "PRQ" : "MGT";
-    return t == 2 ? "DATA" : "CTL";
+    size_t n = strlen(needle);
+    if (!n) return false;
+    for (; *hay; hay++)
+        if (!strncasecmp(hay, needle, n)) return true;
+    return false;
 }
 
-/* ======================= master: pairing + direction ======================= */
-static void pair(const fr_t *m, const fr_t *s)
+static node_t *node_get(const uint8_t *mac, int kind, int rssi)
 {
-    float d = m->rssi - s->rssi - offset_db;
-    if (n_d < 256) w_d[n_d++] = d;
-    if (imu_present()) {
-        int b = ((int)(m->yaw / 10.0f)) % NBIN;
-        if (bins[b].n >= 40) { bins[b].sum /= 2; bins[b].n /= 2; }   /* keep it moving */
-        bins[b].sum += d;
-        bins[b].n++;
-        bins[b].last = m->ms;
+    uint32_t t = now_ms();
+    node_t *fr = NULL, *old = NULL, *weak = NULL;
+    for (int i = 0; i < NDEV; i++) {
+        node_t *n = &nodes[i];
+        if (!n->used) { if (!fr) fr = n; continue; }
+        if (n->kind == kind && !memcmp(n->mac, mac, 6)) return n;
+        if (n == tgt) continue;
+        if (t - n->last_ms > 10000 && (!old || n->last_ms < old->last_ms)) old = n;
+        if (!isnan(n->m_avg) && (!weak || n->m_avg < weak->m_avg)) weak = n;
     }
-    if (dv >= 1)
-        printf("D,%lu,%s,%u,%d,%d,%+.0f,%.0f\n", (unsigned long)m->ms, tname(m->fc0), m->seq, m->rssi, s->rssi, d,
-               imu_present() ? m->yaw : -1.0f);
+    node_t *n = fr ? fr : old ? old : (weak && rssi > weak->m_avg + 3) ? weak : NULL;
+    if (!n) return NULL;                /* table full of stronger, recent devices */
+    memset(n, 0, sizeof(*n));
+    memcpy(n->mac, mac, 6);
+    n->kind = kind;
+    n->used = 1;
+    n->m_avg = n->s_avg = NAN;
+    n->d_last = NAN;
+    n->last_ms = t;
+    snprintf(n->name, sizeof(n->name), "%02x%02x%02x", mac[3], mac[4], mac[5]);
+    return n;
 }
 
-static fr_t *find_in(fr_t *ring, uint8_t fc0, uint16_t seq, uint32_t t)
+static void push_m(node_t *n, int rssi, uint32_t t)
 {
-    for (int k = 0; k < RING; k++) {
-        fr_t *f = &ring[k];
-        if (!f->used && f->ms && f->seq == seq && f->fc0 == fc0 && t - f->ms < 1500) return f;
+    if (!n->nm) { n->m_t0 = t; n->ys = n->yc = 0; }
+    if (n->nm < WBUF) {
+        n->mw[n->nm++] = rssi;
+        float a = imu_yaw * (float)M_PI / 180.0f;
+        n->ys += sinf(a);
+        n->yc += cosf(a);
     }
-    return NULL;
+    n->m_avg = isnan(n->m_avg) ? rssi : n->m_avg * 0.8f + rssi * 0.2f;
+    n->cnt_m++;
+    n->last_ms = t;
 }
 
-static void master_frame(const ev_t *e)
+static void push_s(node_t *n, int rssi, uint32_t t)
 {
-    fr_t f = {.ms = now_ms(), .seq = e->seq, .fc0 = e->fc0, .rssi = e->rssi, .yaw = imu_yaw};
-    if (n_m < 256) w_m[n_m++] = e->rssi;
-    fr_t *s = find_in(sring, f.fc0, f.seq, f.ms);
-    if (s) { s->used = true; f.used = true; pair(&f, s); }
-    mring[mi] = f;
-    mi = (mi + 1) % RING;
+    if (!n->ns) n->s_t0 = t;
+    if (n->ns < WBUF) n->sw[n->ns++] = rssi;
+    n->s_avg = isnan(n->s_avg) ? rssi : n->s_avg * 0.8f + rssi * 0.2f;
+    n->cnt_s++;
+    n->last_ms = t;
+}
+
+static int best_bin(const node_t *n, float *val)
+{
+    uint16_t s = now_s();
+    int best = -1, need = n->kind == EV_BLE ? 1 : 2;
+    float bv = -1e9f;
+    for (int b = 0; b < NBIN; b++)
+        if (n->bn[b] >= need && (uint16_t)(s - n->bt[b]) <= BIN_TTL_S && n->bsum[b] / n->bn[b] > bv) {
+            bv = n->bsum[b] / n->bn[b];
+            best = b;
+        }
+    if (val) *val = bv;
+    return best;
+}
+
+static const char *kname(int k) { return k == EV_BLE ? "BLE" : "WIFI"; }
+
+static void pair_tick(uint32_t t)
+{
+    uint16_t s = now_s();
+    for (int i = 0; i < NDEV; i++) {
+        node_t *n = &nodes[i];
+        if (!n->used) continue;
+        if (n->nm && n->ns) {
+            float m = med_i8(n->mw, n->nm), sl = med_i8(n->sw, n->ns);
+            float d = m - sl - offset_db;
+            float yaw = fmodf(atan2f(n->ys, n->yc) * 180.0f / (float)M_PI + 360.0f, 360.0f);
+            if (imu_present()) {
+                int b = ((int)(yaw / 10.0f)) % NBIN;
+                if ((uint16_t)(s - n->bt[b]) > BIN_TTL_S) { n->bsum[b] = 0; n->bn[b] = 0; }
+                if (n->bn[b] >= 30) { n->bsum[b] /= 2; n->bn[b] /= 2; }
+                n->bsum[b] += d;
+                n->bn[b]++;
+                n->bt[b] = s;
+            }
+            n->d_last = d;
+            n->pairs++;
+            pairs_all_sec++;
+            if (n == tgt) {
+                if (n_tdf < 64) td_f[n_tdf++] = d;
+                if (dv >= 1)
+                    printf("D,%lu,%s,%s,%.1f,%.1f,%+.1f,%.0f\n", (unsigned long)t, kname(n->kind), n->name, m, sl, d,
+                           imu_present() ? yaw : -1.0f);
+            }
+            n->nm = n->ns = 0;
+        }
+        if (n->nm && t - n->m_t0 > 1500) n->nm = 0;     /* the other board did not hear it: drop */
+        if (n->ns && t - n->s_t0 > 1500) n->ns = 0;
+    }
+}
+
+static node_t *pick_target(void)
+{
+    uint32_t t = now_ms();
+    node_t *best = NULL;
+    uint8_t mac[6];
+    if (mode == MODE_NORMAL && xt_target(mac)) {
+        for (int i = 0; i < NDEV; i++)
+            if (nodes[i].used && nodes[i].kind == EV_WIFI && !memcmp(nodes[i].mac, mac, 6)) return &nodes[i];
+    }
+    int kind = mode == MODE_BLE ? EV_BLE : EV_WIFI;
+    const char *bn = xt_ble_name();
+    for (int i = 0; i < NDEV; i++) {          /* BLE: the named victim phone (blename, default OFIARA) first */
+        node_t *n = &nodes[i];
+        if (n->used && kind == EV_BLE && n->kind == EV_BLE && t - n->last_ms < 10000 && ci_has(n->name, bn)) return n;
+    }
+    for (int i = 0; i < NDEV; i++) {          /* otherwise the strongest recent device of this kind */
+        node_t *n = &nodes[i];
+        if (n->used && n->kind == kind && t - n->last_ms < 5000 && !isnan(n->m_avg) && (!best || n->m_avg > best->m_avg)) best = n;
+    }
+    return best;
+}
+
+static void build_view(uint32_t t)
+{
+    duo_view_t v;
+    memset(&v, 0, sizeof(v));
+    v.mode = mode;
+    v.link = s_last_ms && (int32_t)(t - s_last_ms) < LINK_TIMEOUT;
+    v.mirror = mirror;
+    v.ch = xt_channel();
+    for (int i = 0; i < NDEV; i++) {
+        node_t *n = &nodes[i];
+        if (!n->used || t - n->last_ms > 30000) continue;
+        if (n->kind == EV_WIFI) v.n_wifi++; else v.n_ble++;
+        if (n->kind == EV_BLE && t - n->last_ms < 10000) v.ble_recent++;
+        bool show = mode == MODE_BLE ? n->kind == EV_BLE : true;
+        int b = best_bin(n, NULL);
+        if (show && b >= 0 && n != tgt && v.npts < DUO_MAXPTS) {
+            v.pts[v.npts].bearing = b * 10 + 5;
+            v.pts[v.npts].rssi = (int8_t)lroundf(isnan(n->m_avg) ? -95 : n->m_avg);
+            v.pts[v.npts].kind = n->kind;
+            v.npts++;
+        }
+    }
+    for (int b = 0; b < NBIN; b++) v.prof[b] = NAN;
+    v.best_deg = -1;
+    if (tgt) {
+        v.has_tgt = 1;
+        v.tgt_kind = tgt->kind;
+        strlcpy(v.tgt_name, tgt->name, sizeof(v.tgt_name));
+        v.m = tgt->m_avg;
+        v.s = tgt->s_avg;
+        v.diff = tgt->d_last;
+        uint16_t s = now_s();
+        for (int b = 0; b < NBIN; b++)
+            if (tgt->bn[b] && (uint16_t)(s - tgt->bt[b]) <= BIN_TTL_S) v.prof[b] = tgt->bsum[b] / tgt->bn[b];
+        float bd;
+        int b = best_bin(tgt, &bd);
+        if (b >= 0) { v.best_deg = b * 10 + 5; v.best_diff = bd; }
+    } else v.diff = v.m = v.s = NAN;
+    xSemaphoreTake(view_mx, portMAX_DELAY);
+    view = v;
+    xSemaphoreGive(view_mx);
+}
+
+void duo_get_view(duo_view_t *v)
+{
+    if (!view_mx) { memset(v, 0, sizeof(*v)); return; }
+    xSemaphoreTake(view_mx, portMAX_DELAY);
+    *v = view;
+    xSemaphoreGive(view_mx);
+}
+
+static void dump_nodes(int max)
+{
+    static node_t *ord[NDEV];
+    int k = 0;
+    uint32_t t = now_ms();
+    for (int i = 0; i < NDEV; i++)
+        if (nodes[i].used && t - nodes[i].last_ms < 30000) ord[k++] = &nodes[i];
+    for (int i = 1; i < k; i++)                   /* strongest first */
+        for (int j = i; j > 0; j--) {
+            float a = isnan(ord[j]->m_avg) ? -200 : ord[j]->m_avg, b = isnan(ord[j - 1]->m_avg) ? -200 : ord[j - 1]->m_avg;
+            if (a <= b) break;
+            node_t *x = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = x;
+        }
+    for (int i = 0; i < k && i < max; i++) {
+        node_t *n = ord[i];
+        float bd;
+        int b = best_bin(n, &bd);
+        printf("N,%lu,%s,%02x:%02x:%02x:%02x:%02x:%02x,%s,%.0f,%.0f,%+.1f,%d,%+.1f,%lu%s\n", (unsigned long)t, kname(n->kind),
+               n->mac[0], n->mac[1], n->mac[2], n->mac[3], n->mac[4], n->mac[5], n->name, n->m_avg, n->s_avg, n->d_last,
+               b >= 0 ? b * 10 + 5 : -1, b >= 0 ? bd : NAN, (unsigned long)n->pairs, n == tgt ? ",TARGET" : "");
+    }
+}
+
+static void set_mode(int m)
+{
+    if (m == mode) return;
+    mode = m;
+    xt_set_ble_only(m == MODE_BLE);
+    printf("I,%lu,duo: mode %s\n", (unsigned long)now_ms(), m == MODE_BLE ? "BLE only" : "normal (Wi-Fi all channels + BLE 10%)");
+    if (duo_role == ROLE_MASTER) link_send("C,%u,%d", xt_channel(), mode);
+}
+
+/* ======================= master ======================= */
+static void master_wifi(const ev_t *e)
+{
+    node_t *n = node_get(e->a2, EV_WIFI, e->rssi);
+    if (!n) return;
+    uint8_t st = e->fc0 >> 4, t = (e->fc0 >> 2) & 3;
+    if (t == 0 && (st == 8 || st == 5) && e->ssid_len > 0) strlcpy(n->name, e->ssid, sizeof(n->name));
+    else if (t == 0 && st == 4 && e->ssid_len > 0 && strlen(n->name) == 6 && isxdigit((unsigned char)n->name[0]))
+        snprintf(n->name, sizeof(n->name), "?%.15s", e->ssid);   /* probing phone: show what it looks for */
+    push_m(n, e->rssi, now_ms());
 }
 
 static void master_rx(char *p)
 {
     s_last_ms = now_ms();
-    if (p[0] == 'R') {
-        unsigned fc0, seq;
+    if ((p[0] == 'W' || p[0] == 'L') && p[1] == ',') {
+        uint8_t m[6];
         int rssi;
-        if (sscanf(p, "R,%x,%u,%d", &fc0, &seq, &rssi) != 3) { crc_err++; return; }
-        fr_t f = {.ms = now_ms(), .seq = seq, .fc0 = fc0, .rssi = rssi};
-        if (n_s < 256) w_s[n_s++] = rssi;
-        fr_t *m = find_in(mring, f.fc0, f.seq, f.ms);
-        if (m) { m->used = true; f.used = true; pair(m, &f); }
-        sring[si] = f;
-        si = (si + 1) % RING;
+        unsigned v[6];
+        if (sscanf(p + 2, "%2x%2x%2x%2x%2x%2x,%d", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &rssi) != 7) { crc_err++; return; }
+        for (int i = 0; i < 6; i++) m[i] = v[i];
+        s_frames_sec++;
+        node_t *n = node_get(m, p[0] == 'L' ? EV_BLE : EV_WIFI, rssi);
+        if (n) push_s(n, rssi, now_ms());
     } else if (p[0] == 'H') {
         unsigned long ms, boot;
-        int ch, lk, n;
-        if (sscanf(p, "H,%lu,%d,%d,%d,%lu", &ms, &ch, &lk, &n, &boot) == 5) {
+        int ch, md;
+        if (sscanf(p, "H,%lu,%d,%d,%lu", &ms, &ch, &md, &boot) == 4) {
             if (s_boot && boot != s_boot) printf("I,%lu,duo: slave rebooted\n", (unsigned long)now_ms());
-            if (!s_boot || boot != s_boot) printf("I,%lu,duo: link to slave OK\n", (unsigned long)now_ms());
+            if (boot != s_boot) printf("I,%lu,duo: link to slave OK\n", (unsigned long)now_ms());
             s_ch = ch;
-            s_locked = lk;
+            s_mode = md;
             s_boot = boot;
         }
     }
 }
 
+static void master_hop(uint32_t t)
+{
+    static uint32_t t_hop;
+    static int k, other = 13;
+    if (mode != MODE_NORMAL || t - t_hop < DWELL_MS) return;
+    t_hop = t;
+    int tc = xt_target_ch(), ch;
+    if (!scan_on && tc) ch = tc;
+    else if (tc && (k++ % 2) == 0) ch = tc;
+    else {
+        other = other % 13 + 1;
+        if (other == tc) other = other % 13 + 1;
+        ch = other;
+    }
+    if (ch != xt_channel()) xt_set_channel(ch);
+    link_send("C,%d,%d", ch, mode);
+}
+
 static void master_second(uint32_t t)
 {
-    uint8_t mac[6];
-    char ms[18] = "-";
-    bool lk = xt_target(mac);
-    if (lk) snprintf(ms, sizeof(ms), "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    link_send("C,%u,%s", lk && !xt_hopping() ? xt_channel() : 0, ms);
-
-    if (want_clear) { want_clear = false; memset(bins, 0, sizeof(bins)); printf("I,%lu,duo: direction bins cleared\n", (unsigned long)t); }
-    int best = -1;
-    float bestv = -1e9f;
-    for (int b = 0; b < NBIN; b++) {
-        if (bins[b].n && t - bins[b].last > BIN_TTL) bins[b].n = 0, bins[b].sum = 0;
-        if (bins[b].n >= 3 && bins[b].sum / bins[b].n > bestv) { bestv = bins[b].sum / bins[b].n; best = b; }
+    link_send("C,%u,%d", xt_channel(), mode);
+    if (want_clear) {
+        want_clear = false;
+        for (int i = 0; i < NDEV; i++) { memset(nodes[i].bsum, 0, sizeof(nodes[i].bsum)); memset(nodes[i].bn, 0, sizeof(nodes[i].bn)); }
+        printf("I,%lu,duo: direction bins cleared\n", (unsigned long)t);
     }
-    int pairs = n_d;
-    float mm = med_i8(w_m, n_m), sm = med_i8(w_s, n_s), dm = med_f(w_d, n_d);
-    uint32_t age = !s_last_ms ? 999999 : (int32_t)(t - s_last_ms) < 0 ? 0 : t - s_last_ms;   /* rx can be newer than t */
-    printf("X,%lu,master,%u,%d,%d,%.1f,%d,%.1f,%d,%+.1f,%.0f,%d,%+.1f,%lu,%d,%d,%lu\n", (unsigned long)t, xt_channel(),
-           lk && !xt_hopping(), n_m, mm, n_s, sm, pairs, dm, imu_present() ? imu_yaw : -1.0f,
-           best >= 0 ? best * 10 + 5 : -1, best >= 0 ? bestv : NAN, (unsigned long)age, s_ch, s_locked, (unsigned long)crc_err);
-    duo_view.ch = xt_channel();
-    duo_view.locked = lk && !xt_hopping();
-    duo_view.m_med = mm;
-    duo_view.s_med = sm;
-    duo_view.diff = dm;
-    duo_view.pairs = pairs;
-    duo_view.best_deg = best >= 0 ? best * 10 + 5 : -1;
-    duo_view.best_diff = bestv;
-    duo_view.link = age < LINK_TIMEOUT;
-    duo_view.mirror = mirror;
-    n_m = n_s = n_d = 0;
+    node_t *nt = pick_target();
+    if (nt != tgt) {
+        tgt = nt;
+        if (tgt) printf("I,%lu,duo: target %s %s\n", (unsigned long)t, kname(tgt->kind), tgt->name);
+    }
+    int nw = 0, nb = 0;
+    for (int i = 0; i < NDEV; i++)
+        if (nodes[i].used && t - nodes[i].last_ms < 30000) { if (nodes[i].kind == EV_WIFI) nw++; else nb++; }
+    float bd = NAN;
+    int b = tgt ? best_bin(tgt, &bd) : -1;
+    uint32_t age = !s_last_ms ? 999999 : (int32_t)(t - s_last_ms) < 0 ? 0 : t - s_last_ms;
+    printf("X,%lu,master,%u,%d,%u,%.1f,%u,%.1f,%d,%+.1f,%.0f,%d,%+.1f,%lu,%d,%d,%lu,%s,%d,%d,%lu,%lu,%s\n", (unsigned long)t,
+           xt_channel(), tgt != NULL, tgt ? tgt->cnt_m : 0, tgt ? tgt->m_avg : NAN, tgt ? tgt->cnt_s : 0,
+           tgt ? tgt->s_avg : NAN, n_tdf, med_f(td_f, n_tdf), imu_present() ? imu_yaw : -1.0f, b >= 0 ? b * 10 + 5 : -1,
+           b >= 0 ? bd : NAN, (unsigned long)age, s_ch, s_mode, (unsigned long)crc_err, mode == MODE_BLE ? "ble" : "normal",
+           nw, nb, (unsigned long)s_frames_sec, (unsigned long)pairs_all_sec, tgt ? tgt->name : "-");
+    static int k;
+    if (want_dump) { want_dump = false; dump_nodes(NDEV); }
+    else if (dv >= 1 && ++k % 5 == 0) dump_nodes(12);
+    for (int i = 0; i < NDEV; i++) nodes[i].cnt_m = nodes[i].cnt_s = 0;
+    n_tdf = 0;
+    s_frames_sec = pairs_all_sec = 0;
 }
 
 /* ======================= slave ======================= */
-static void slave_frame(const ev_t *e)
-{
-    link_send("R,%02x,%u,%d", e->fc0, e->seq, e->rssi);
-    sent++;
-    if (n_r < 256) w_r[n_r++] = e->rssi;
-    if (dv >= 2) printf("R,%lu,%s,%u,%d\n", (unsigned long)now_ms(), tname(e->fc0), e->seq, e->rssi);
-}
-
 static void slave_rx(char *p)
 {
     m_last_ms = now_ms();
     if (p[0] != 'C') return;
-    int ch;
-    char ms[20];
-    if (sscanf(p, "C,%d,%19s", &ch, ms) != 2 || ch < 1 || ch > 13) return;   /* ch 0 = master still searching */
-    uint8_t m[6];
-    unsigned v[6];
-    bool hasmac = sscanf(ms, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6;
-    for (int i = 0; i < 6; i++) m[i] = v[i];
-    xt_follow(ch, hasmac ? m : NULL);
+    int ch, md;
+    if (sscanf(p, "C,%d,%d", &ch, &md) != 2) return;
+    if (md != mode) set_mode(md);
+    if (mode == MODE_NORMAL && ch >= 1 && ch <= 13 && ch != xt_channel()) xt_set_channel(ch);
 }
 
 static void slave_second(uint32_t t)
 {
-    uint8_t mac[6];
-    bool lk = xt_target(mac) && !xt_hopping();
-    int n = n_r;
-    link_send("H,%lu,%u,%d,%d,%lu", (unsigned long)t, xt_channel(), lk, n, (unsigned long)boot_id);
+    link_send("H,%lu,%u,%d,%lu", (unsigned long)t, xt_channel(), mode, (unsigned long)boot_id);
     uint32_t age = !m_last_ms ? 999999 : (int32_t)(t - m_last_ms) < 0 ? 0 : t - m_last_ms;
-    printf("X,%lu,slave,%u,%d,%d,%.1f,%lu,%lu,%lu\n", (unsigned long)t, xt_channel(), lk, n, med_i8(w_r, n_r),
-           (unsigned long)sent, (unsigned long)age, (unsigned long)crc_err);
+    printf("X,%lu,slave,%u,%s,%lu,%lu,%lu,%lu,%lu\n", (unsigned long)t, xt_channel(), mode == MODE_BLE ? "ble" : "normal",
+           (unsigned long)sl_w, (unsigned long)sl_b, (unsigned long)sent, (unsigned long)age, (unsigned long)crc_err);
     static bool had_link;
     if (age < LINK_TIMEOUT && !had_link) printf("I,%lu,duo: link to master OK\n", (unsigned long)t);
     if (age >= LINK_TIMEOUT && had_link) printf("I,%lu,duo: link to master LOST (check D6/D7 crossed + GND)\n", (unsigned long)t);
     had_link = age < LINK_TIMEOUT;
-    n_r = 0;
-    sent = 0;
+    sl_w = sl_b = sent = 0;
 }
 
-/* ======================= common ======================= */
-void duo_frame(const ev_t *e)
+/* ======================= hooks from main.c ======================= */
+void duo_wifi(const ev_t *e)
 {
-    if (e->fc1 & 0x08) return;                 /* retries: same seq, would pair twice */
-    if (duo_role == ROLE_MASTER) master_frame(e);
-    else if (duo_role == ROLE_SLAVE) slave_frame(e);
+    if (duo_role == ROLE_NONE) return;
+    if ((e->fc1 & 0x08) || (e->a2[0] & 0x01)) return;      /* retries, multicast transmitter */
+    if (((e->fc0 >> 2) & 3) == 1) return;                 /* control frames */
+    if (duo_role == ROLE_MASTER) { master_wifi(e); return; }
+    sl_w++;
+    if (e->rssi < -95) return;
+    link_send("W,%02x%02x%02x%02x%02x%02x,%d", e->a2[0], e->a2[1], e->a2[2], e->a2[3], e->a2[4], e->a2[5], e->rssi);
+    sent++;
 }
+
+void duo_ble(const ev_t *e, const char *name)
+{
+    if (duo_role == ROLE_NONE) return;
+    if (duo_role == ROLE_MASTER) {
+        node_t *n = node_get(e->a2, EV_BLE, e->rssi);
+        if (!n) return;
+        if (name && name[0]) strlcpy(n->name, name, sizeof(n->name));
+        push_m(n, e->rssi, now_ms());
+        return;
+    }
+    sl_b++;
+    link_send("L,%02x%02x%02x%02x%02x%02x,%d", e->a2[0], e->a2[1], e->a2[2], e->a2[3], e->a2[4], e->a2[5], e->rssi);
+    sent++;
+}
+
+void duo_button(void) { want_toggle = true; }
 
 static void rx_line(char *l)
 {
@@ -274,14 +503,22 @@ void duo_poll(uint32_t t)
     if (duo_role == ROLE_NONE) return;
     static char line[128];
     static int n;
-    uint8_t b[256];
-    int got = uart_read_bytes(LINK_UART, b, sizeof(b), 0);
-    for (int i = 0; i < got; i++) {
-        char c = b[i];
-        if (c == '\n' || c == '\r') {
-            if (n) { line[n] = 0; rx_line(line); n = 0; }
-        } else if (c >= 32 && c < 127 && n < (int)sizeof(line) - 1) line[n++] = c;
-        else if (c < 32 || c >= 127) n = 0;    /* binary garbage (boot log of the other board) */
+    static uint8_t b[512];
+    int got;
+    while ((got = uart_read_bytes(LINK_UART, b, sizeof(b), 0)) > 0)
+        for (int i = 0; i < got; i++) {
+            char c = b[i];
+            if (c == '\n' || c == '\r') {
+                if (n) { line[n] = 0; rx_line(line); n = 0; }
+            } else if (c >= 32 && c < 127 && n < (int)sizeof(line) - 1) line[n++] = c;
+            else n = 0;                    /* binary garbage (boot log of the other board) */
+        }
+    if (duo_role == ROLE_MASTER) {
+        if (want_toggle) { want_toggle = false; set_mode(mode == MODE_BLE ? MODE_NORMAL : MODE_BLE); }
+        if (want_mode >= 0) { set_mode(want_mode); want_mode = -1; }
+        master_hop(t);
+        static uint32_t t_pair;
+        if (t - t_pair >= PAIR_MS) { t_pair = t; pair_tick(t); build_view(t); }
     }
     static uint32_t t_sec;
     if (t - t_sec >= 1000) {
@@ -294,35 +531,40 @@ void duo_poll(uint32_t t)
 void duo_cmd(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("I,%lu,duo role=%s v=%d offset=%.1f mirror=%d crc_err=%lu link_age=%lu ms\n", (unsigned long)now_ms(),
-               duo_role_name(), dv, offset_db, mirror, (unsigned long)crc_err,
-               (unsigned long)(now_ms() - (duo_role == ROLE_MASTER ? s_last_ms : m_last_ms)));
+        printf("I,%lu,duo role=%s mode=%s scan=%d v=%d offset=%.1f mirror=%d crc_err=%lu\n", (unsigned long)now_ms(),
+               duo_role_name(), mode == MODE_BLE ? "ble" : "normal", scan_on, dv, offset_db, mirror, (unsigned long)crc_err);
         return;
     }
     if (!strcmp(argv[1], "v") && argc > 2) dv = atoi(argv[2]);
     else if (!strcmp(argv[1], "offset") && argc > 2) offset_db = atof(argv[2]);
     else if (!strcmp(argv[1], "clear")) want_clear = true;
     else if (!strcmp(argv[1], "mirror")) mirror = -mirror;
-    else { printf("E,duo [v 0|1|2] [offset <dB>] [clear] [mirror]\n"); return; }
-    printf("I,%lu,duo v=%d offset=%.1f mirror=%d\n", (unsigned long)now_ms(), dv, offset_db, mirror);
+    else if (!strcmp(argv[1], "dev")) { want_dump = true; return; }
+    else if (!strcmp(argv[1], "scan") && argc > 2) scan_on = !strcmp(argv[2], "on");
+    else if (!strcmp(argv[1], "mode") && argc > 2) { want_mode = !strcmp(argv[2], "ble") ? MODE_BLE : MODE_NORMAL; return; }
+    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal]\n"); return; }
+    printf("I,%lu,duo v=%d offset=%.1f mirror=%d scan=%d\n", (unsigned long)now_ms(), dv, offset_db, mirror, scan_on);
 }
 
 void duo_init(void)
 {
     if (duo_role == ROLE_NONE) return;
+    view_mx = xSemaphoreCreateMutex();
     boot_id = esp_random() % 100000;
     uart_config_t c = {.baud_rate = LINK_BAUD, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
                        .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
-    if (uart_driver_install(LINK_UART, 4096, 4096, 0, NULL, 0) != ESP_OK || uart_param_config(LINK_UART, &c) != ESP_OK ||
+    if (uart_driver_install(LINK_UART, 8192, 8192, 0, NULL, 0) != ESP_OK || uart_param_config(LINK_UART, &c) != ESP_OK ||
         uart_set_pin(LINK_UART, LINK_TX, LINK_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK) {
         printf("E,duo: uart init failed\n");
         return;
     }
-    gpio_pullup_en(LINK_RX);                   /* idle high when the other board is unplugged */
+    gpio_pullup_en(LINK_RX);
     printf("I,%lu,duo: role %s, link UART D6 TX / D7 RX %d baud\n", (unsigned long)now_ms(), duo_role_name(), LINK_BAUD);
     if (duo_role == ROLE_MASTER)
-        printf("# D,ms,type,seq,m_rssi,s_rssi,diff,yaw\n"
-               "# X,ms,master,ch,locked,m_n,m_med,s_n,s_med,pairs,diff_med,yaw,best_deg,best_diff,link_age_ms,s_ch,s_locked,crc_err\n");
+        printf("# D,ms,kind,name,m_med,s_med,diff,yaw\n"
+               "# N,ms,kind,mac,name,m_avg,s_avg,diff,best_deg,best_diff,pairs\n"
+               "# X,ms,master,ch,tgt_ok,m_n,m_avg,s_n,s_avg,pairs,diff_med,yaw,best_deg,best_diff,link_age_ms,s_ch,s_mode,"
+               "crc_err,mode,n_wifi,n_ble,slave_frames,pairs_all,target\n");
     else
-        printf("# X,ms,slave,ch,locked,n,med,sent,master_age_ms,crc_err\n");
+        printf("# X,ms,slave,ch,mode,wifi_frames,ble_frames,sent,master_age_ms,crc_err\n");
 }

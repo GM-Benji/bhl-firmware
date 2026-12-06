@@ -107,5 +107,17 @@ Monitor commands: `m <cmd>` master, `s <cmd>` slave, `b <cmd>` both. Useful: `m 
 `m imu zero`, `m duo offset <dB>` (subtract a fixed master-slave difference), `m duo mirror` (arrow on the wrong side),
 `m oled ssd1306` (picture shifted/garbled), `m duo v 0` (fewer lines). `tools/duo -d` shows every paired frame.
 
-OLED: top = master/slave RSSI and channel, big number = diff (dB), circle = arrow to the best direction found
-while sweeping (needs IMU), bottom = best bearing or link/IMU warnings.
+**Modes** (button SW2 on master D3 toggles, debounced; or `m duo mode ble|normal`):
+- normal: Wi-Fi on all channels (master hops every 150 ms, slave follows; the OFIARA_TEST channel every other slot) + BLE 10 % duty
+- BLE only: Wi-Fi off, BLE 100 % on both boards. The OLED is inverted (white background) in this mode.
+
+Every Wi-Fi transmitter and BLE device heard by both boards goes into the master's table (64 entries), and each one gets
+its own direction from diff vs IMU yaw. `m duo dev` prints the table (N lines). `m duo scan off` = stay on the hotspot channel.
+
+**OLED (master)**, radar on the right, up = where the device points now:
+- left: mode (WIFI+BLE / BLE ONLY), target name, big diff (dB), `M`/`S` = target RSSI on master/slave, `W`/`B` = device counts
+- radar: outline = target signal vs direction (bigger = stronger there), line + square = target's best direction,
+  dots = Wi-Fi devices, `+` = BLE devices, placed at their best direction, nearer the centre = stronger signal
+- top-right inverted `B` (normal mode) = a BLE device was heard in the last 10 s: press the button for BLE-only mode
+- bottom right = heading (deg, relative to power-on), `NO LINK!` = no data from the slave
+- target: the OFIARA_TEST hotspot (normal) or a BLE device named like `blename` (default OFIARA), else the strongest device

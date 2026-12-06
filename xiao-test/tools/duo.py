@@ -6,7 +6,8 @@
     tools/duo -a              # everything the boards print
 
 Type while it runs:   m <cmd>  -> master,  s <cmd> -> slave,  b <cmd> -> both,  q -> quit
-  e.g.  m duo clear   (reset direction)   m imu zero   m duo offset 3   m oled ssd1306   b status
+  e.g.  m duo clear (reset directions)  m imu zero  m duo dev (device table)  m duo mode ble|normal
+        m duo scan off (stay on the hotspot channel)  m duo offset 3  m oled ssd1306  b status
 Raw logs: logs/duo_<time>_master.csv and _slave.csv
 """
 import argparse, datetime, os, sys, threading, time
@@ -52,19 +53,21 @@ def fnum(x, fmt="{:.0f}"):
 
 def pretty_x(role, f):
     ok, bad = col("32", "OK"), col("31", "NO")
-    if role == "master" and len(f) >= 18:
-        ms, _, ch, lk, mn, mm, sn, sm, pairs, dm, yaw, best, bestd, age, sch, slk, crc = f[1:18]
+    if role == "master" and len(f) >= 24:
+        (ms, _, ch, tok, mn, mm, sn, sm, pairs, dm, yaw, best, bestd, age, sch, smode, crc,
+         mode, nw, nb, sfr, pall, name) = f[1:24]
         link = int(age) < 3000
-        state["master"].update(ch=ch, lk=lk == "1", link=link, pairs=int(pairs), crc=int(crc))
-        return (f"ch{ch} {'LOCK' if lk == '1' else col('33', 'SEARCH')}  own {fnum(mm)} dBm ({mn}/s)  "
-                f"slave {fnum(sm)} dBm ({sn}/s)  pairs {pairs}/s  diff {col('1', fnum(dm, '{:+.1f}'))} dB  "
-                f"yaw {fnum(yaw)}  best {'--' if best == '-1' else best + ' deg (' + fnum(bestd, '{:+.1f}') + ')'}  "
-                f"link {ok if link else bad}  slave-ch {sch}  crc {crc}")
+        state["master"].update(link=link, pairs=int(pall), sfr=int(sfr), crc=int(crc), mode=mode, tgt=tok == "1")
+        mtxt = col("1;34", "BLE-ONLY") if mode == "ble" else "WIFI+BLE"
+        return (f"{mtxt} ch{ch:>2}  devices wifi {nw} ble {nb}  target {col('1', name)}: own {fnum(mm)} "
+                f"slave {fnum(sm)} diff {col('1', fnum(dm, '{:+.1f}'))} dB  best "
+                f"{'--' if best == '-1' else best + ' deg (' + fnum(bestd, '{:+.1f}') + ')'}  yaw {fnum(yaw)}  "
+                f"pairs {pall}/s  slave frames {sfr}/s  link {ok if link else bad}  crc {crc}")
     if role == "slave" and len(f) >= 10:
-        ms, _, ch, lk, n, med, sent, age, crc = f[1:10]
+        ms, _, ch, mode, nw, nb, sent, age, crc = f[1:10]
         link = int(age) < 3000
-        state["slave"].update(ch=ch, lk=lk == "1", link=link, crc=int(crc))
-        return (f"ch{ch} {'LOCK' if lk == '1' else col('33', 'SEARCH')}  own {fnum(med)} dBm ({n}/s)  "
+        state["slave"].update(link=link, crc=int(crc), mode=mode)
+        return (f"{'BLE-ONLY' if mode == 'ble' else 'WIFI+BLE'} ch{ch:>2}  heard wifi {nw}/s ble {nb}/s  "
                 f"sent {sent}/s  link {ok if link else bad}  crc {crc}")
     return ",".join(f)
 
@@ -146,7 +149,7 @@ class Board:
             say(f"{TAG[self.role]} {line}")
         elif k == "X":
             say(f"{TAG[self.role]} {pretty_x(self.role, f)}")
-        elif k == "D" and a.d:
+        elif k in ("D", "N") and a.d:
             say(f"{TAG[self.role]} {col('2', line)}")
         elif k in ("I", "E") or line.startswith("> "):
             if "status mode" in line and not a.a:
@@ -177,15 +180,15 @@ def verdict():
         probs = []
         if not m.get("link") or not s.get("link"):
             probs.append("UART link down (wires: master D6->slave D7, master D7<-slave D6, GND-GND)")
-        if not m.get("lk") or not s.get("lk"):
-            probs.append("hotspot not locked on both (OFIARA_TEST on, 2.4 GHz?)")
-        elif m.get("ch") != s.get("ch"):
-            probs.append(f"channels differ (master {m.get('ch')}, slave {s.get('ch')})")
-        if m.get("link") and m.get("lk") and m.get("pairs", 0) == 0:
+        elif m.get("sfr", 0) == 0:
+            probs.append("no frames from the slave reach the master")
+        elif m.get("pairs", 0) == 0:
             probs.append("no paired frames yet")
+        if m.get("mode") != s.get("mode"):
+            probs.append(f"modes differ (master {m.get('mode')}, slave {s.get('mode')})")
         if m.get("crc", 0) or s.get("crc", 0):
             probs.append(f"checksum errors master {m.get('crc')} slave {s.get('crc')} (loose wire / missing GND)")
-        say(col("32", "== SETUP OK: link up, same channel, frames paired") if not probs
+        say(col("32", "== SETUP OK: link up, same mode, frames paired") if not probs
             else col("31", "== CHECK: " + "; ".join(probs)))
 
 

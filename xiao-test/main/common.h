@@ -43,3 +43,32 @@ extern volatile float imu_yaw, imu_pitch, imu_roll;
 
 /* portal.c */
 void portal_start(void);
+
+/* imu.c: shared I2C bus on D4/D5 (NULL if init failed) */
+#include "driver/i2c_master.h"
+extern i2c_master_bus_handle_t xt_i2c_bus;
+
+/* main.c helpers for duo.c */
+uint8_t xt_channel(void);
+bool xt_hopping(void);
+bool xt_target(uint8_t *mac);                       /* copies the target, returns whether one is locked */
+void xt_follow(uint8_t ch, const uint8_t *mac);     /* fixed channel (no hopping) + target, mac may be NULL */
+
+/* duo.c: master/slave link */
+enum { ROLE_NONE, ROLE_MASTER, ROLE_SLAVE };
+extern volatile int duo_role;
+const char *duo_role_name(void);
+void duo_init(void);
+void duo_frame(const ev_t *e);
+void duo_poll(uint32_t t);
+void duo_cmd(int argc, char **argv);
+typedef struct {
+    int ch, locked, pairs, best_deg, link, mirror;
+    float m_med, s_med, diff, best_diff;
+} duo_view_t;
+extern volatile duo_view_t duo_view;
+
+/* oled.c */
+void oled_init(void);
+bool oled_present(void);
+void oled_set_type(bool is_sh1106);

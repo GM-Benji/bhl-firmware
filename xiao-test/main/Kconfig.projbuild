@@ -2,4 +2,15 @@ menu "xiao-test"
 config XT_BOOT_TUNE
     bool "Boot straight into the reflector gain test (find OFIARA_TEST, stream G lines)"
     default n
+
+choice XT_ROLE
+    prompt "Board role in the two-board scanner"
+    default XT_ROLE_NONE
+config XT_ROLE_NONE
+    bool "none (single-board test firmware)"
+config XT_ROLE_MASTER
+    bool "master: reflector antenna + IMU + OLED, pairs frames with the slave"
+config XT_ROLE_SLAVE
+    bool "slave: omni reference antenna, sends its frames to the master over UART"
+endchoice
 endmenu

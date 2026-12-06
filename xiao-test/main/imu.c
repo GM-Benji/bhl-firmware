@@ -14,6 +14,7 @@
 #define LOOP_MS 10                 /* 100 Hz integration */
 
 static i2c_master_dev_handle_t mpu;
+i2c_master_bus_handle_t xt_i2c_bus;
 static bool present;
 static volatile bool want_cal, want_zero;
 volatile bool imu_print = true;
@@ -98,12 +99,12 @@ void imu_init(void)
     };
     i2c_master_bus_handle_t bus;
     if (i2c_new_master_bus(&bc, &bus) != ESP_OK) { printf("I,%lu,imu: i2c init failed\n", (unsigned long)now_ms()); return; }
+    xt_i2c_bus = bus;                     /* kept for the OLED, even without an IMU */
     uint8_t addr = 0;
     if (i2c_master_probe(bus, 0x68, 50) == ESP_OK) addr = 0x68;
     else if (i2c_master_probe(bus, 0x69, 50) == ESP_OK) addr = 0x69;
     if (!addr) {
         printf("I,%lu,imu: no MPU-6050 on D4/D5 (ok on boards without IMU)\n", (unsigned long)now_ms());
-        i2c_del_master_bus(bus);
         return;
     }
     i2c_device_config_t dc = {.dev_addr_length = I2C_ADDR_BIT_LEN_7, .device_address = addr, .scl_speed_hz = 400000};

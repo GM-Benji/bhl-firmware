@@ -341,6 +341,23 @@ static void tune_report(void)
         tune_base_set ? tune_base : 0.0f, cur_ch);
 }
 
+static void set_target(const uint8_t *m, const char *why);
+
+/* ---- helpers for duo.c (all called from the processing task) ---- */
+uint8_t xt_channel(void) { return cur_ch; }
+bool xt_hopping(void) { return hopping; }
+bool xt_target(uint8_t *mac) { if (target_set) memcpy(mac, target, 6); return target_set; }
+void xt_follow(uint8_t ch, const uint8_t *mac)
+{
+    if (hopping || ch != cur_ch) {
+        hopping = false;
+        cur_ch = ch;
+        esp_wifi_set_channel(cur_ch, WIFI_SECOND_CHAN_NONE);
+        printf("I,%lu,following master: ch %u\n", (unsigned long)now_ms(), cur_ch);
+    }
+    if (mac && (!target_set || memcmp(mac, target, 6))) set_target(mac, "from master");
+}
+
 static void set_target(const uint8_t *m, const char *why)
 {
     char s[18];
@@ -413,6 +430,7 @@ static void handle_wifi(const ev_t *e)
         if (!(e->fc1 & 0x08)) last_seq[cls] = e->seq;
         meas_add(e->rssi);
         tune_push(e->rssi);
+        duo_frame(e);
         static bool l;
         led(l = !l);
     }
@@ -561,11 +579,12 @@ static void proc_task(void *arg)
         if (tune_on && t - t_tune >= (uint32_t)tune_period) { t_tune = t; tune_report(); }
         if (t - t_win >= 1000) {
             t_win = t;
-            if (tune_on) memset(&win, 0, sizeof(win));          /* tune mode: only G lines */
+            if (tune_on || duo_role) memset(&win, 0, sizeof(win));   /* tune / duo: own lines only */
             else if (mode != M_OFF || ble_scan_running()) flush_window();
             else memset(&win, 0, sizeof(win));
         }
         if (mode == M_PROBE && t - win10_t0 >= 10000) flush_probe_window();
+        duo_poll(t);
     }
 }
 
@@ -683,6 +702,9 @@ static const char HELP[] =
     "  stalist                            stations on our SoftAP\n"
     "  tune on [win_ms] | off             reflector gain test: G line every 0.5 s (also on UART D6, 115200)\n"
     "  tune base [dBm|clear]              set baseline = current median (or a value); G shows gain vs it\n"
+    "  role                               print this board's role (master / slave / none)\n"
+    "  duo [v 0|1|2] [offset dB] [clear] [mirror]  master/slave link: D lines, diff offset, reset direction, flip arrow\n"
+    "  oled sh1106|ssd1306                OLED controller (1.3\" = sh1106, 0.96\" = ssd1306)\n"
     "  imu zero|cal|on|off                MPU-6050 (if present): zero yaw, recalibrate gyro, Y lines on/off\n"
     "  ping <ms> [ip] | ping off          ap mode: ping the target station (wakes a sleeping phone)\n"
     "  ble on|off                         passive BLE scan (combine with sniff for coexistence test)\n"
@@ -740,6 +762,9 @@ static void handle_cmd(char *line)
 
     if (!strcmp(c, "help") || !strcmp(c, "?")) printf(HELP, tgt_ssid, ble_name);
     else if (!strcmp(c, "status")) cmd_status();
+    else if (!strcmp(c, "role")) printf("I,%lu,role %s\n", (unsigned long)now_ms(), duo_role_name());
+    else if (!strcmp(c, "duo")) duo_cmd(argc, argv);
+    else if (!strcmp(c, "oled") && argc > 1) oled_set_type(strcmp(argv[1], "ssd1306") != 0);
     else if (!strcmp(c, "sniff")) wifi_apply(M_SNIFF);
     else if (!strcmp(c, "probe")) wifi_apply(M_PROBE);
     else if (!strcmp(c, "off")) wifi_apply(M_OFF);
@@ -930,9 +955,18 @@ void app_main(void)
     xTaskCreatePinnedToCore(proc_task, "proc", 6144, NULL, 5, NULL, 0);
     xTaskCreatePinnedToCore(console_task, "console", 6144, NULL, 3, NULL, 1);
 
-    printf("\nI,%lu,xiao-test ready (bhl-project detection tests). Type 'help'.\n", (unsigned long)now_ms());
-    uart_mirror_init();
+    printf("\nI,%lu,xiao-test ready role=%s (bhl-project). Type 'help'.\n", (unsigned long)now_ms(), duo_role_name());
+    if (duo_role == ROLE_NONE) uart_mirror_init();     /* duo builds use the UART for the board-to-board link */
+    else duo_init();
+    if (duo_role == ROLE_MASTER) oled_init();
     wifi_apply(M_SNIFF);
+    if (duo_role != ROLE_NONE) {
+        /* both boards look for the hotspot by themselves; the slave then follows the master's channel/target */
+        verbose = 0;
+        hopping = true;
+        imu_print = false;
+        printf("I,%lu,%s: searching '%s'\n", (unsigned long)now_ms(), duo_role_name(), tgt_ssid);
+    }
 #ifdef CONFIG_XT_BOOT_TUNE
     /* gain-test build: find the hotspot by itself and stream G lines, no commands needed */
     verbose = 0;

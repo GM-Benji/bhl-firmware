@@ -1,0 +1,6 @@
+#!/bin/sh
+# Two-board scanner monitor (master + slave on USB). Usage: tools/duo [-d] [-a]
+cd "$(dirname "$0")/.." || exit 1
+PY="$HOME/.espressif/tools/python/v6.1.1/venv/bin/python"
+[ -x "$PY" ] || PY=python3
+exec "$PY" tools/duo.py "$@"

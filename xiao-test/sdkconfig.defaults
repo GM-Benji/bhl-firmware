@@ -25,5 +25,5 @@ CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=512
 
-# Reflector gain-test build (branch reflector-tune): boot straight into tune mode
-CONFIG_XT_BOOT_TUNE=y
+# Two-board scanner, branch master: this board = reflector antenna + IMU + OLED
+CONFIG_XT_ROLE_MASTER=y

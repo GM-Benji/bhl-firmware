@@ -83,3 +83,29 @@ The same lines go out on the **hardware UART: D6 (GPIO43) = TX, 115200 8N1** (co
   `imu zero|cal|on|off`.
 - `tools/pair.py x1.csv x2.csv` pairs frames of two boards by MAC + seq and prints diff = RSSI_x1 - RSSI_x2 (and diff by yaw with `--mac`).
 - First result (antennas 12 cm apart): ~30 dB isolation, 84 % of frames paired (`logs/t7_coupling_summary.md`).
+
+## Two-board scanner: master + slave (branches `master`, `slave`)
+Same firmware, role set at build time (`CONFIG_XT_ROLE_MASTER` / `CONFIG_XT_ROLE_SLAVE` in `sdkconfig.defaults`).
+The `slave` branch is `master` plus one commit that flips the role. To change shared code: commit on `master`, then
+`git checkout slave && git rebase master`.
+
+| Board | Hardware | Does |
+|---|---|---|
+| master | corner reflector antenna (55 mm), MPU-6050 + OLED on D4/D5 | finds OFIARA_TEST, tells the slave channel + target, pairs frames, diff by yaw, OLED arrow |
+| slave | omni antenna, nothing else | follows the master's channel/target, sends every target frame (type, seq, RSSI) over UART |
+
+Wiring: **master D6 -> slave D7, master D7 <- slave D6, GND - GND** (460800 8N1, checksummed lines).
+On two USB cables to the same laptop the GND is already common, but connect it anyway for battery use.
+
+```bash
+cd ~/bhl/firmware
+./flash -b master -p 17:b8      # board with reflector + IMU + OLED (MAC suffix of yours)
+./flash -b slave  -p 17:bc      # omni board
+cd xiao-test && tools/duo       # both on USB: status line per board per second, verdict every 10 s
+```
+Monitor commands: `m <cmd>` master, `s <cmd>` slave, `b <cmd>` both. Useful: `m duo clear` (reset direction),
+`m imu zero`, `m duo offset <dB>` (subtract a fixed master-slave difference), `m duo mirror` (arrow on the wrong side),
+`m oled ssd1306` (picture shifted/garbled), `m duo v 0` (fewer lines). `tools/duo -d` shows every paired frame.
+
+OLED: top = master/slave RSSI and channel, big number = diff (dB), circle = arrow to the best direction found
+while sweeping (needs IMU), bottom = best bearing or link/IMU warnings.

@@ -87,7 +87,7 @@ The same lines go out on the **hardware UART: D6 (GPIO43) = TX, 115200 8N1** (co
 ## Two-board scanner: master + slave (branches `master`, `slave`)
 Same firmware, role set at build time (`CONFIG_XT_ROLE_MASTER` / `CONFIG_XT_ROLE_SLAVE` in `sdkconfig.defaults`).
 The `slave` branch is `master` plus one commit that flips the role. To change shared code: commit on `master`, then
-`git checkout slave && git rebase master`.
+`git checkout slave && git merge master` (no rebase, so no force-push is needed).
 
 | Board | Hardware | Does |
 |---|---|---|

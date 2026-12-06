@@ -192,7 +192,7 @@ static void master_second(uint32_t t)
     }
     int pairs = n_d;
     float mm = med_i8(w_m, n_m), sm = med_i8(w_s, n_s), dm = med_f(w_d, n_d);
-    uint32_t age = s_last_ms ? t - s_last_ms : 999999;
+    uint32_t age = !s_last_ms ? 999999 : (int32_t)(t - s_last_ms) < 0 ? 0 : t - s_last_ms;   /* rx can be newer than t */
     printf("X,%lu,master,%u,%d,%d,%.1f,%d,%.1f,%d,%+.1f,%.0f,%d,%+.1f,%lu,%d,%d,%lu\n", (unsigned long)t, xt_channel(),
            lk && !xt_hopping(), n_m, mm, n_s, sm, pairs, dm, imu_present() ? imu_yaw : -1.0f,
            best >= 0 ? best * 10 + 5 : -1, best >= 0 ? bestv : NAN, (unsigned long)age, s_ch, s_locked, (unsigned long)crc_err);
@@ -238,7 +238,7 @@ static void slave_second(uint32_t t)
     bool lk = xt_target(mac) && !xt_hopping();
     int n = n_r;
     link_send("H,%lu,%u,%d,%d,%lu", (unsigned long)t, xt_channel(), lk, n, (unsigned long)boot_id);
-    uint32_t age = m_last_ms ? t - m_last_ms : 999999;
+    uint32_t age = !m_last_ms ? 999999 : (int32_t)(t - m_last_ms) < 0 ? 0 : t - m_last_ms;
     printf("X,%lu,slave,%u,%d,%d,%.1f,%lu,%lu,%lu\n", (unsigned long)t, xt_channel(), lk, n, med_i8(w_r, n_r),
            (unsigned long)sent, (unsigned long)age, (unsigned long)crc_err);
     static bool had_link;

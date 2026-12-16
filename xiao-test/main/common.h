@@ -84,7 +84,7 @@ typedef struct {
     float diff, m, s, best_diff;
     int learned, learn_ago_ms;
     int cal_state, cal_n, cal_left_ms, cal_ago_ms;  /* cal_state 0 never, 1 running, 2 ok, 3 failed */
-    float thr, offset;                              /* beep threshold (dB above the sky reference), reference */
+    float thr, thr_wifi, thr_ble, offset;                   /* beep threshold for the current target (dB above the sky reference), Wi-Fi one, reference */
     uint32_t d_age, tgt_id;                         /* ms since the target's last diff; changes when the target does */                      /* last `learn`: devices added, ms ago (-1 = never) */
     uint32_t m_age;                                 /* ms since the master last heard the target */
     float prof[NBIN];                               /* target: mean diff per direction bin, NAN = no data */

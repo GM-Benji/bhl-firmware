@@ -130,7 +130,8 @@ its own direction from diff vs IMU yaw. `m duo dev` prints the table (N lines). 
 **Sky calibration** (menu 2 clicks, or `m duo cal`): point the antenna at the sky and keep it there until the
 screen says `CAL OK` (8-20 s; it hops only on busy channels and needs 40 samples). With nothing in the beam, the
 median master-slave difference of all devices becomes the reference (`offset`, diff 0) and its spread + 3 dB the
-beep threshold (`thr`, 4..15 dB). Both are saved in flash. `m duo thr 8` sets the threshold by hand.
+beep threshold (`thr`, 4..15 dB) for BLE targets; Wi-Fi targets use `thr` x 1.8 (`m duo wifimul 1.5` to change).
+All saved in flash. `m duo thr 8` sets the BLE threshold by hand.
 
 **Filtering out our own devices** (master):
 - routers/APs (anything that sends beacons, probe responses or from-DS data) are hidden from the radar, the counts and

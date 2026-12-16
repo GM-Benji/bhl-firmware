@@ -78,7 +78,8 @@ static uint32_t learn_ms;
 static uint32_t ch_seen[14];         /* last Wi-Fi frame per channel, any device */
 #define CAL_MAX    600
 static volatile bool want_cal;
-static float beep_thr = 6.0f;           /* dB above the reference before the buzzer starts */
+static float beep_thr = 6.0f;           /* dB above the reference before the buzzer starts (BLE targets) */
+static float wifi_mul = 1.8f;           /* Wi-Fi targets: beep_thr x this (user 2026-12-16: Wi-Fi beeped too easily, BLE fine) */
 static float cal_buf[CAL_MAX];
 static int cal_n, cal_state;            /* 0 never, 1 running, 2 ok, 3 failed */
 static uint32_t cal_t0, cal_done_ms;
@@ -306,6 +307,8 @@ static void build_view(uint32_t t)
     v.ch = xt_channel();
     v.learned = learned;
     v.thr = beep_thr;
+    v.thr_wifi = beep_thr * wifi_mul;
+    v.thr_ble = beep_thr;
     v.offset = offset_db;
     v.cal_state = cal_state;
     v.cal_n = cal_n;
@@ -333,6 +336,7 @@ static void build_view(uint32_t t)
     if (tgt) {
         v.has_tgt = 1;
         v.tgt_kind = tgt->kind;
+        if (tgt->kind == EV_WIFI) v.thr = v.thr_wifi;
         strlcpy(v.tgt_name, tgt->name, sizeof(v.tgt_name));
         v.m = tgt->m_avg;
         v.m_age = tgt->m_last ? t - tgt->m_last : 999999;
@@ -587,6 +591,7 @@ static void cal_save(void)
     float b[2] = {offset_db, beep_thr};
     if (nvs_open("xt", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_blob(h, "cal", b, sizeof(b));
+    nvs_set_blob(h, "wmul", (const float *)&wifi_mul, sizeof(float));
     nvs_commit(h);
     nvs_close(h);
 }
@@ -600,8 +605,12 @@ static void cal_load(void)
     if (nvs_get_blob(h, "cal", b, &sz) == ESP_OK && sz == sizeof(b) && isfinite(b[0]) && isfinite(b[1])) {
         offset_db = b[0];
         beep_thr = b[1];
-        printf("I,%lu,duo: calibration loaded: reference %+.1f dB, beep threshold %.1f dB\n", (unsigned long)now_ms(), b[0], b[1]);
     }
+    float w;
+    sz = sizeof(w);
+    if (nvs_get_blob(h, "wmul", &w, &sz) == ESP_OK && sz == sizeof(w) && isfinite(w) && w > 0) wifi_mul = w;
+    printf("I,%lu,duo: reference %+.1f dB, beep threshold BLE %.1f dB, Wi-Fi %.1f dB (x%.2f)\n", (unsigned long)now_ms(),
+           offset_db, beep_thr, beep_thr * wifi_mul, wifi_mul);
     nvs_close(h);
 }
 
@@ -629,8 +638,8 @@ static void cal_poll(uint32_t t)
         cal_state = 2;
         cal_save();
         want_clear = true;                    /* direction bins were built with the old reference */
-        printf("I,%lu,duo: calibration OK: %d samples, reference %+.1f dB, p90 %+.1f, beep threshold %.1f dB (saved)\n",
-               (unsigned long)t, cal_n, med, cal_p90, beep_thr);
+        printf("I,%lu,duo: calibration OK: %d samples, reference %+.1f dB, p90 %+.1f, beep threshold BLE %.1f dB, Wi-Fi %.1f dB (saved)\n",
+               (unsigned long)t, cal_n, med, cal_p90, beep_thr, beep_thr * wifi_mul);
     }
     for (int i = 0; i < NDEV; i++)            /* drop the ignore-list devices let in for the calibration */
         if (nodes[i].used && nodes[i].ign) { if (&nodes[i] == tgt) tgt = NULL; nodes[i].used = 0; }
@@ -683,10 +692,11 @@ void duo_cmd(int argc, char **argv)
     else if (!strcmp(argv[1], "learn")) { want_learn = true; return; }
     else if (!strcmp(argv[1], "cal")) { want_cal = true; return; }
     else if (!strcmp(argv[1], "thr") && argc > 2) { beep_thr = atof(argv[2]); cal_save(); }
+    else if (!strcmp(argv[1], "wifimul") && argc > 2 && atof(argv[2]) > 0) { wifi_mul = atof(argv[2]); cal_save(); }
     else if (!strcmp(argv[1], "aps") && argc > 2) hide_aps = strcmp(argv[2], "show") != 0;
     else if (!strcmp(argv[1], "mode") && argc > 2) { want_mode = !strcmp(argv[2], "ble") ? MODE_BLE : MODE_NORMAL; return; }
-    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal] [learn] [cal] [thr <dB>] [aps hide|show]\n"); return; }
-    printf("I,%lu,duo v=%d offset=%.1f thr=%.1f mirror=%d scan=%d aps=%s\n", (unsigned long)now_ms(), dv, offset_db, beep_thr, mirror, scan_on, hide_aps ? "hide" : "show");
+    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal] [learn] [cal] [thr <dB>] [wifimul <x>] [aps hide|show]\n"); return; }
+    printf("I,%lu,duo v=%d offset=%.1f thr_ble=%.1f thr_wifi=%.1f (x%.2f) mirror=%d scan=%d aps=%s\n", (unsigned long)now_ms(), dv, offset_db, beep_thr, beep_thr * wifi_mul, wifi_mul, mirror, scan_on, hide_aps ? "hide" : "show");
 }
 
 void duo_init(void)

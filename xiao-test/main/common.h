@@ -74,14 +74,18 @@ void duo_ble(const ev_t *e, const char *name);      /* every BLE advert (name fr
 void duo_poll(uint32_t t);
 void duo_cmd(int argc, char **argv);
 void duo_button(void);
-void duo_learn(void);                               /* put every device seen now on the ignore list */
+void duo_learn(void);
+void duo_calibrate(void);                           /* 8 s sky calibration */                               /* put every device seen now on the ignore list */
 int duo_mode(void);
 typedef struct { int16_t bearing; int8_t rssi; uint8_t kind; } duo_pt_t;
 typedef struct {
     int mode, link, mirror, ch, n_wifi, n_ble, ble_recent, has_tgt, tgt_kind, best_deg, npts;
     char tgt_name[17];
     float diff, m, s, best_diff;
-    int learned, learn_ago_ms;                      /* last `learn`: devices added, ms ago (-1 = never) */
+    int learned, learn_ago_ms;
+    int cal_state, cal_n, cal_left_ms, cal_ago_ms;  /* cal_state 0 never, 1 running, 2 ok, 3 failed */
+    float thr, offset;                              /* beep threshold (dB above the sky reference), reference */
+    uint32_t d_age, tgt_id;                         /* ms since the target's last diff; changes when the target does */                      /* last `learn`: devices added, ms ago (-1 = never) */
     uint32_t m_age;                                 /* ms since the master last heard the target */
     float prof[NBIN];                               /* target: mean diff per direction bin, NAN = no data */
     duo_pt_t pts[DUO_MAXPTS];                       /* other devices with a known direction */
@@ -94,6 +98,16 @@ void button_init(void);
 /* fx.c: LED bar + buzzer on the master */
 void fx_init(void);
 void fx_cmd(int argc, char **argv);
+bool fx_quiet(void);
+void fx_set_quiet(bool q);                          /* saved in flash */
+void fx_chirp(int n);                               /* n short confirmation beeps */
+
+/* ui.c: button menu */
+typedef struct { bool menu, quiet, msg; int clicks; char msg1[22], msg2[22]; } ui_view_t;
+void ui_click(void);
+void ui_hold(void);
+void ui_tick(uint32_t t);
+void ui_get(ui_view_t *v);
 
 /* oled.c */
 void oled_init(void);

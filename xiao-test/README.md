@@ -120,20 +120,35 @@ its own direction from diff vs IMU yaw. `m duo dev` prints the table (N lines). 
   dots = Wi-Fi devices, `+` = BLE devices, placed at their best direction, nearer the centre = stronger signal
 - top-right inverted `B` (normal mode) = a BLE device was heard in the last 10 s: press the button for BLE-only mode
 - bottom right = heading (deg, relative to power-on), `NO LINK!` = no data from the slave
-- target: the OFIARA_TEST hotspot (normal) or a BLE device named like `blename` (default OFIARA), else the strongest device
+- target: the OFIARA_TEST hotspot (normal) or a BLE device named like `blename` (default OFIARA), else the device
+  with the highest diff = what the antenna points at (switches only for a 2 dB better one), else the strongest
+
+**Button menu** (hold the button 2 s; short press outside the menu = normal <-> BLE-only):
+- the menu counts clicks; 1 s after the last click: **1 click** = sound LOUD <-> QUIET (saved), **2 clicks** = sky
+  calibration, **3 clicks** = ignore own devices (learn); hold again = close, 10 s idle = close
+
+**Sky calibration** (menu 2 clicks, or `m duo cal`): point the antenna at the sky and keep it there until the
+screen says `CAL OK` (8-20 s; it hops only on busy channels and needs 40 samples). With nothing in the beam, the
+median master-slave difference of all devices becomes the reference (`offset`, diff 0) and its spread + 3 dB the
+beep threshold (`thr`, 4..15 dB). Both are saved in flash. `m duo thr 8` sets the threshold by hand.
 
 **Filtering out our own devices** (master):
 - routers/APs (anything that sends beacons, probe responses or from-DS data) are hidden from the radar, the counts and
   the target choice; the OFIARA_TEST hotspot stays. `m duo aps show` / `m duo aps hide` (default hide)
-- ignore list (saved in flash, max 128): **hold the button 2 s** (or `m duo learn`) and every device heard in the last
+- ignore list (saved in flash, max 128): **menu, 3 clicks** (or `m duo learn`) and every device heard in the last
   30 s goes on it, except the OFIARA targets; the OLED shows `IGNORED n`. Do it at the start, away from the search
   area, with the team's phones/laptops on. `m ignore list`, `m ignore add|del <mac>`, `m ignore clear`
 - `m duo dev` lists devices; kind `ap` = router
 - limit: phones and laptops change random MACs (BLE every ~15 min, Wi-Fi probes often), so they can come back: learn again
 
 **LED bar + buzzer** (master only; LED bar 8x WS2812 on D9/GPIO8, active buzzer HW-041 on D0/GPIO1, both on +5V):
-- signal = target RSSI on the master (reflector) board, mapped from -90 dBm (1 LED, beep every 1.2 s) to -40 dBm
-  (8 LEDs, beep every 80 ms); target not heard for 3 s = LEDs off and silent
+- LEDs = target RSSI on the master (reflector) board, -90 dBm = 1 LED .. -40 dBm = 8 LEDs; not heard for 3 s = off
+- buzzer = the target's diff (shown big on the OLED): silent below the threshold, 1 beep/s at the threshold, up to
+  ~8/s at threshold + 10 dB, off again below threshold - 1.5 dB; 0.5 s quiet after the target changes
+- volume: loud = pin on; quiet = PWM at 30 % duty (`m fx quiet 20` changes the %, `m fx pwm 4000` the frequency;
+  an active buzzer has no volume input, so how quiet it gets depends on the module). `m fx loud` / `m fx quiet`
+- `m fx log 1` prints `F,ms,target,diff,thr,period_ms` at every beep (to check a beep against the screen)
+- host simulations (no board): `tools/sim/run.sh`
 - colour along the bar green -> red (normal) or blue -> magenta (BLE-only); the count of lit LEDs is the reading
 - `m fx` state, `m fx mute`, `m fx bri 1-255` (default 24), `m fx range -85 -45`, `m fx buz low` (if the buzzer
-  sounds when it should be quiet), `m fx test` (runs the bar up/down with beeps)
+  sounds when it should be quiet, not saved), `m fx test` (runs the bar up/down with beeps)

@@ -151,12 +151,67 @@ static float rssi_r(int rssi)          /* strong = near the centre */
     return 5 + f * (RR - 7);
 }
 
+/* full-screen pages: menu, calibration, messages. Returns true if one was drawn. */
+static bool draw_page(const duo_view_t *v)
+{
+    char s[32];
+    ui_view_t u;
+    ui_get(&u);
+    if (u.menu) {
+        text(0, 0, 1, "MENU");
+        snprintf(s, sizeof(s), "clicks: %d", u.clicks);
+        text(70, 0, 1, s);
+        line(0, 9, 127, 9);
+        snprintf(s, sizeof(s), "1x SOUND -> %s", u.quiet ? "LOUD" : "QUIET");
+        text(0, 13, 1, s);
+        text(0, 23, 1, "2x CALIBRATE");
+        text(0, 32, 1, "   (point at the sky)");
+        text(0, 42, 1, "3x IGNORE OWN DEVICES");
+        text(0, 55, 1, "hold: close");
+        return true;
+    }
+    if (v->cal_state == 1) {
+        text(0, 0, 2, "CALIBRATE");
+        text(0, 20, 1, "point the antenna");
+        text(0, 29, 1, "at the SKY + hold it");
+        snprintf(s, sizeof(s), "%d s", (v->cal_left_ms + 999) / 1000);
+        text(0, 42, 2, s);
+        snprintf(s, sizeof(s), "samples %d", v->cal_n);
+        text(60, 46, 1, s);
+        return true;
+    }
+    if (v->cal_ago_ms >= 0 && v->cal_ago_ms < 4000) {
+        if (v->cal_state == 2) {
+            text(0, 0, 2, "CAL OK");
+            snprintf(s, sizeof(s), "reference %+.1f dB", v->offset);
+            text(0, 24, 1, s);
+            snprintf(s, sizeof(s), "beep above %+.1f dB", v->thr);
+            text(0, 34, 1, s);
+            snprintf(s, sizeof(s), "%d samples", v->cal_n);
+            text(0, 44, 1, s);
+        } else {
+            text(0, 0, 2, "CAL FAILED");
+            text(0, 24, 1, "too few devices heard");
+            text(0, 34, 1, "by both boards");
+            text(0, 44, 1, "old values kept");
+        }
+        return true;
+    }
+    if (u.msg) {
+        text(0, 20, 1, u.msg1);
+        text(0, 32, 1, u.msg2);
+        return true;
+    }
+    return false;
+}
+
 static void draw(void)
 {
     char s[32];
     duo_view_t v;
     duo_get_view(&v);
     memset(fb, 0, sizeof(fb));
+    if (draw_page(&v)) return;
     bool imu = imu_present();
     float yaw = imu ? imu_yaw : 0;
 
@@ -241,7 +296,7 @@ static void oled_task(void *arg)
         }
         draw();
         flush();
-        vTaskDelay(pdMS_TO_TICKS(250));
+        vTaskDelay(pdMS_TO_TICKS(150));
     }
 }
 

@@ -185,7 +185,7 @@ static bool draw_page(const duo_view_t *v)
             text(0, 0, 2, "CAL OK");
             snprintf(s, sizeof(s), "reference %+.1f dB", v->offset);
             text(0, 24, 1, s);
-            snprintf(s, sizeof(s), "beep above %+.1f dB", v->thr);
+            snprintf(s, sizeof(s), "beep WiFi+%.0f BLE+%.0f", v->thr_wifi, v->thr_ble);
             text(0, 34, 1, s);
             snprintf(s, sizeof(s), "%d samples", v->cal_n);
             text(0, 44, 1, s);

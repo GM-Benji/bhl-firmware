@@ -167,7 +167,8 @@ static void draw(void)
     if (isnan(v.diff)) text(0, 19, 3, "--");
     else { snprintf(s, sizeof(s), "%+.0f", v.diff); text(0, 19, 3, s); }
     if (v.has_tgt) { snprintf(s, sizeof(s), "M%.0f S%.0f", v.m, v.s); text(0, 45, 1, s); }
-    if (!v.link) text(0, 55, 1, "NO LINK!");
+    if (v.learn_ago_ms >= 0 && v.learn_ago_ms < 4000) { snprintf(s, sizeof(s), "IGNORED %d", v.learned); text(0, 55, 1, s); }
+    else if (!v.link) text(0, 55, 1, "NO LINK!");
     else { snprintf(s, sizeof(s), "W%d B%d", v.n_wifi, v.n_ble); text(0, 55, 1, s); }
 
     /* ---- radar: up = where the device points now ---- */

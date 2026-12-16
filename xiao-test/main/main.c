@@ -38,7 +38,7 @@
 #define LED_GPIO      21        /* XIAO user LED, active low */
 #define MAX_WIN       1024      /* RSSI samples kept per 1 s window */
 #define MAX_MACS      512       /* probe-mode session table */
-#define MAX_IGNORE    64
+#define MAX_IGNORE    128
 #define MAX_MEAS      500
 
 QueueHandle_t evq;
@@ -714,6 +714,15 @@ static void ignore_load(void)
     if (nvs_get_blob(h, "ign", ignore_list, &sz) == ESP_OK) n_ignore = sz / 6;
     nvs_close(h);
 }
+
+bool xt_ignored(const uint8_t *m) { return ignored(m); }
+bool xt_ignore_add(const uint8_t *m)
+{
+    if (ignored(m) || n_ignore >= MAX_IGNORE) return false;
+    memcpy(ignore_list[n_ignore++], m, 6);
+    return true;
+}
+void xt_ignore_save(void) { ignore_save(); }
 
 /* ======================= console ======================= */
 static const char HELP[] =

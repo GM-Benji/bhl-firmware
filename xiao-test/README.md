@@ -122,6 +122,15 @@ its own direction from diff vs IMU yaw. `m duo dev` prints the table (N lines). 
 - bottom right = heading (deg, relative to power-on), `NO LINK!` = no data from the slave
 - target: the OFIARA_TEST hotspot (normal) or a BLE device named like `blename` (default OFIARA), else the strongest device
 
+**Filtering out our own devices** (master):
+- routers/APs (anything that sends beacons, probe responses or from-DS data) are hidden from the radar, the counts and
+  the target choice; the OFIARA_TEST hotspot stays. `m duo aps show` / `m duo aps hide` (default hide)
+- ignore list (saved in flash, max 128): **hold the button 2 s** (or `m duo learn`) and every device heard in the last
+  30 s goes on it, except the OFIARA targets; the OLED shows `IGNORED n`. Do it at the start, away from the search
+  area, with the team's phones/laptops on. `m ignore list`, `m ignore add|del <mac>`, `m ignore clear`
+- `m duo dev` lists devices; kind `ap` = router
+- limit: phones and laptops change random MACs (BLE every ~15 min, Wi-Fi probes often), so they can come back: learn again
+
 **LED bar + buzzer** (master only; LED bar 8x WS2812 on D9/GPIO8, active buzzer HW-041 on D0/GPIO1, both on +5V):
 - signal = target RSSI on the master (reflector) board, mapped from -90 dBm (1 LED, beep every 1.2 s) to -40 dBm
   (8 LEDs, beep every 80 ms); target not heard for 3 s = LEDs off and silent

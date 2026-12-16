@@ -57,6 +57,9 @@ void xt_set_channel(uint8_t ch);                    /* fixed channel, no hopping
 void xt_set_ble_only(bool on);                      /* BLE 100 % + Wi-Fi off, or Wi-Fi sniff + BLE 10 % */
 const char *xt_ble_name(void);
 void xt_follow(uint8_t ch, const uint8_t *mac);
+bool xt_ignored(const uint8_t *mac);                /* ignore list (NVS), also used by the scanner */
+bool xt_ignore_add(const uint8_t *mac);             /* false if already there or the list is full */
+void xt_ignore_save(void);
 
 /* duo.c: master/slave link */
 enum { ROLE_NONE, ROLE_MASTER, ROLE_SLAVE };
@@ -71,12 +74,14 @@ void duo_ble(const ev_t *e, const char *name);      /* every BLE advert (name fr
 void duo_poll(uint32_t t);
 void duo_cmd(int argc, char **argv);
 void duo_button(void);
+void duo_learn(void);                               /* put every device seen now on the ignore list */
 int duo_mode(void);
 typedef struct { int16_t bearing; int8_t rssi; uint8_t kind; } duo_pt_t;
 typedef struct {
     int mode, link, mirror, ch, n_wifi, n_ble, ble_recent, has_tgt, tgt_kind, best_deg, npts;
     char tgt_name[17];
     float diff, m, s, best_diff;
+    int learned, learn_ago_ms;                      /* last `learn`: devices added, ms ago (-1 = never) */
     uint32_t m_age;                                 /* ms since the master last heard the target */
     float prof[NBIN];                               /* target: mean diff per direction bin, NAN = no data */
     duo_pt_t pts[DUO_MAXPTS];                       /* other devices with a known direction */

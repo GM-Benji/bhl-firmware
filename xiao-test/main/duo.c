@@ -23,7 +23,7 @@
  *
  * Debug lines on the USB console (master):
  *   D,ms,kind,name,m_med,s_med,diff,yaw          target device, every pair (duo v 1)
- *   N,ms,kind,mac,name,m_avg,s_avg,diff,best_deg,best_diff,pairs     top devices every 5 s (duo v 1) / `duo dev`
+ *   N,ms,kind(wifi|ap|ble),mac,name,m_avg,s_avg,diff,best_deg,best_diff,pairs     top devices every 5 s (duo v 1) / `duo dev`
  *   X,ms,master,ch,tgt_ok,m_n,m_avg,s_n,s_avg,pairs,diff,yaw,best_deg,best_diff,link_age_ms,s_ch,s_mode,crc_err,
  *     mode,n_wifi,n_ble,slave_frames,pairs_all,target_name
  * slave:
@@ -65,7 +65,9 @@ const char *duo_role_name(void) { return duo_role == ROLE_MASTER ? "master" : du
 
 static volatile int dv = 1;             /* 0 = X lines only, 1 = + D/N lines */
 static volatile float offset_db;
-static volatile bool want_clear, want_toggle, want_dump, scan_on = true;
+static volatile bool want_clear, want_toggle, want_dump, want_learn, scan_on = true, hide_aps = true;
+static int learned = -1;
+static uint32_t learn_ms;
 static volatile int want_mode = -1;
 static volatile int mirror = 1;
 static int mode;                        /* MODE_NORMAL / MODE_BLE */
@@ -77,7 +79,7 @@ int duo_mode(void) { return mode; }
 
 /* ======================= device table (master) ======================= */
 typedef struct {
-    uint8_t mac[6], kind, used;
+    uint8_t mac[6], kind, used, ap;     /* ap: sent beacons / probe responses / from-DS data = router, not a phone */
     char name[17];
     uint32_t last_ms, m_last;           /* any board / master only */
     float m_avg, s_avg;
@@ -144,6 +146,7 @@ static bool ci_has(const char *hay, const char *needle)
 
 static node_t *node_get(const uint8_t *mac, int kind, int rssi)
 {
+    if (xt_ignored(mac)) return NULL;  /* ignore list: our own phones, laptops, the router (`duo learn`) */
     uint32_t t = now_ms();
     node_t *fr = NULL, *old = NULL, *weak = NULL;
     for (int i = 0; i < NDEV; i++) {
@@ -257,7 +260,7 @@ static node_t *pick_target(void)
     }
     for (int i = 0; i < NDEV; i++) {          /* otherwise the strongest recent device of this kind */
         node_t *n = &nodes[i];
-        if (n->used && n->kind == kind && t - n->last_ms < 5000 && !isnan(n->m_avg) && (!best || n->m_avg > best->m_avg)) best = n;
+        if (n->used && n->kind == kind && !(hide_aps && n->ap) && t - n->last_ms < 5000 && !isnan(n->m_avg) && (!best || n->m_avg > best->m_avg)) best = n;
     }
     return best;
 }
@@ -270,9 +273,12 @@ static void build_view(uint32_t t)
     v.link = s_last_ms && (int32_t)(t - s_last_ms) < LINK_TIMEOUT;
     v.mirror = mirror;
     v.ch = xt_channel();
+    v.learned = learned;
+    v.learn_ago_ms = learned < 0 ? -1 : (int)(t - learn_ms);
     for (int i = 0; i < NDEV; i++) {
         node_t *n = &nodes[i];
         if (!n->used || t - n->last_ms > 30000) continue;
+        if (hide_aps && n->ap && n != tgt) continue;
         if (n->kind == EV_WIFI) v.n_wifi++; else v.n_ble++;
         if (n->kind == EV_BLE && t - n->last_ms < 10000) v.ble_recent++;
         bool show = mode == MODE_BLE ? n->kind == EV_BLE : true;
@@ -331,7 +337,7 @@ static void dump_nodes(int max)
         node_t *n = ord[i];
         float bd;
         int b = best_bin(n, &bd);
-        printf("N,%lu,%s,%02x:%02x:%02x:%02x:%02x:%02x,%s,%.0f,%.0f,%+.1f,%d,%+.1f,%lu%s\n", (unsigned long)t, kname(n->kind),
+        printf("N,%lu,%s,%02x:%02x:%02x:%02x:%02x:%02x,%s,%.0f,%.0f,%+.1f,%d,%+.1f,%lu%s\n", (unsigned long)t, n->ap ? "ap" : kname(n->kind),
                n->mac[0], n->mac[1], n->mac[2], n->mac[3], n->mac[4], n->mac[5], n->name, n->m_avg, n->s_avg, n->d_last,
                b >= 0 ? b * 10 + 5 : -1, b >= 0 ? bd : NAN, (unsigned long)n->pairs, n == tgt ? ",TARGET" : "");
     }
@@ -352,6 +358,7 @@ static void master_wifi(const ev_t *e)
     node_t *n = node_get(e->a2, EV_WIFI, e->rssi);
     if (!n) return;
     uint8_t st = e->fc0 >> 4, t = (e->fc0 >> 2) & 3;
+    if ((t == 0 && (st == 8 || st == 5)) || (t == 2 && (e->fc1 & 3) == 2)) n->ap = 1;
     if (t == 0 && (st == 8 || st == 5) && e->ssid_len > 0) strlcpy(n->name, e->ssid, sizeof(n->name));
     else if (t == 0 && st == 4 && e->ssid_len > 0 && strlen(n->name) == 6 && isxdigit((unsigned char)n->name[0]))
         snprintf(n->name, sizeof(n->name), "?%.15s", e->ssid);   /* probing phone: show what it looks for */
@@ -404,6 +411,27 @@ static void master_hop(uint32_t t)
 static void master_second(uint32_t t)
 {
     link_send("C,%u,%d", xt_channel(), mode);
+    if (want_learn) {
+        want_learn = false;
+        uint8_t hs[6];
+        bool has_hs = xt_target(hs);
+        const char *bn = xt_ble_name();
+        int k = 0, full = 0;
+        for (int i = 0; i < NDEV; i++) {
+            node_t *n = &nodes[i];
+            if (!n->used || t - n->last_ms > 30000) continue;
+            if (has_hs && n->kind == EV_WIFI && !memcmp(n->mac, hs, 6)) continue;     /* never the test targets */
+            if (n->kind == EV_BLE && bn[0] && ci_has(n->name, bn)) continue;
+            if (xt_ignore_add(n->mac)) k++; else full++;
+            if (n == tgt) tgt = NULL;
+            n->used = 0;
+        }
+        xt_ignore_save();
+        learned = k;
+        learn_ms = t;
+        printf("I,%lu,duo: learn: %d devices added to the ignore list%s (`ignore list`, `ignore clear`)\n", (unsigned long)t, k,
+               full ? " - LIST FULL, some not added" : "");
+    }
     if (want_clear) {
         want_clear = false;
         for (int i = 0; i < NDEV; i++) { memset(nodes[i].bsum, 0, sizeof(nodes[i].bsum)); memset(nodes[i].bn, 0, sizeof(nodes[i].bn)); }
@@ -486,6 +514,7 @@ void duo_ble(const ev_t *e, const char *name)
 }
 
 void duo_button(void) { want_toggle = true; }
+void duo_learn(void) { want_learn = true; }
 
 static void rx_line(char *l)
 {
@@ -542,9 +571,11 @@ void duo_cmd(int argc, char **argv)
     else if (!strcmp(argv[1], "mirror")) mirror = -mirror;
     else if (!strcmp(argv[1], "dev")) { want_dump = true; return; }
     else if (!strcmp(argv[1], "scan") && argc > 2) scan_on = !strcmp(argv[2], "on");
+    else if (!strcmp(argv[1], "learn")) { want_learn = true; return; }
+    else if (!strcmp(argv[1], "aps") && argc > 2) hide_aps = strcmp(argv[2], "show") != 0;
     else if (!strcmp(argv[1], "mode") && argc > 2) { want_mode = !strcmp(argv[2], "ble") ? MODE_BLE : MODE_NORMAL; return; }
-    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal]\n"); return; }
-    printf("I,%lu,duo v=%d offset=%.1f mirror=%d scan=%d\n", (unsigned long)now_ms(), dv, offset_db, mirror, scan_on);
+    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal] [learn] [aps hide|show]\n"); return; }
+    printf("I,%lu,duo v=%d offset=%.1f mirror=%d scan=%d aps=%s\n", (unsigned long)now_ms(), dv, offset_db, mirror, scan_on, hide_aps ? "hide" : "show");
 }
 
 void duo_init(void)

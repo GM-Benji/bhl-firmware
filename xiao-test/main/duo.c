@@ -78,8 +78,10 @@ static uint32_t learn_ms;
 static uint32_t ch_seen[14];         /* last Wi-Fi frame per channel, any device */
 #define CAL_MAX    600
 static volatile bool want_cal;
-static float beep_thr = 6.0f;           /* dB above the reference before the buzzer starts (BLE targets) */
-static float wifi_mul = 1.8f;           /* Wi-Fi targets: beep_thr x this (user 2026-12-16: Wi-Fi beeped too easily, BLE fine) */
+/* Beep when the diff on the screen is +3 or more (user 2026-12-16). 2.5 so a diff shown rounded as "+3" always beeps.
+ * Fixed: the calibration sets only the reference (diff 0), not the threshold. */
+static float beep_thr = 2.5f;           /* dB, displayed diff */
+static float wifi_mul = 1.0f;           /* Wi-Fi threshold = beep_thr x this (`duo wifimul`) */
 static float cal_buf[CAL_MAX];
 static int cal_n, cal_state;            /* 0 never, 1 running, 2 ok, 3 failed */
 static uint32_t cal_t0, cal_done_ms;
@@ -588,10 +590,10 @@ static void rx_line(char *l)
 static void cal_save(void)
 {
     nvs_handle_t h;
-    float b[2] = {offset_db, beep_thr};
+    float b[2] = {beep_thr, wifi_mul};
     if (nvs_open("xt", NVS_READWRITE, &h) != ESP_OK) return;
-    nvs_set_blob(h, "cal", b, sizeof(b));
-    nvs_set_blob(h, "wmul", (const float *)&wifi_mul, sizeof(float));
+    nvs_set_blob(h, "ref", (const float *)&offset_db, sizeof(float));
+    nvs_set_blob(h, "thr3", b, sizeof(b));       /* new key: thresholds saved by older builds are not used */
     nvs_commit(h);
     nvs_close(h);
 }
@@ -599,16 +601,17 @@ static void cal_save(void)
 static void cal_load(void)
 {
     nvs_handle_t h;
-    float b[2];
-    size_t sz = sizeof(b);
+    float b[2], r;
+    size_t sz = sizeof(r);
     if (nvs_open("xt", NVS_READONLY, &h) != ESP_OK) return;
-    if (nvs_get_blob(h, "cal", b, &sz) == ESP_OK && sz == sizeof(b) && isfinite(b[0]) && isfinite(b[1])) {
-        offset_db = b[0];
-        beep_thr = b[1];
+    if (nvs_get_blob(h, "ref", &r, &sz) == ESP_OK && sz == sizeof(r) && isfinite(r)) offset_db = r;
+    else if (sz = sizeof(b), nvs_get_blob(h, "cal", b, &sz) == ESP_OK && sz == sizeof(b) && isfinite(b[0]))
+        offset_db = b[0];                        /* older build: keep its reference, drop its threshold */
+    sz = sizeof(b);
+    if (nvs_get_blob(h, "thr3", b, &sz) == ESP_OK && sz == sizeof(b) && isfinite(b[0]) && isfinite(b[1]) && b[1] > 0) {
+        beep_thr = b[0];
+        wifi_mul = b[1];
     }
-    float w;
-    sz = sizeof(w);
-    if (nvs_get_blob(h, "wmul", &w, &sz) == ESP_OK && sz == sizeof(w) && isfinite(w) && w > 0) wifi_mul = w;
     printf("I,%lu,duo: reference %+.1f dB, beep threshold BLE %.1f dB, Wi-Fi %.1f dB (x%.2f)\n", (unsigned long)now_ms(),
            offset_db, beep_thr, beep_thr * wifi_mul, wifi_mul);
     nvs_close(h);
@@ -632,13 +635,11 @@ static void cal_poll(uint32_t t)
         qsort(cal_buf, cal_n, sizeof(float), cmp_f);
         float med = cal_buf[cal_n / 2];
         cal_p90 = cal_buf[cal_n * 9 / 10];
-        float thr = cal_p90 - med + 3.0f;      /* the noisy upper tail of "nothing in front" + 3 dB margin */
-        offset_db = med;
-        beep_thr = thr < 4 ? 4 : thr > 15 ? 15 : thr;
+        offset_db = med;                      /* threshold stays (beep at +3 on the screen) */
         cal_state = 2;
         cal_save();
         want_clear = true;                    /* direction bins were built with the old reference */
-        printf("I,%lu,duo: calibration OK: %d samples, reference %+.1f dB, p90 %+.1f, beep threshold BLE %.1f dB, Wi-Fi %.1f dB (saved)\n",
+        printf("I,%lu,duo: calibration OK: %d samples, reference %+.1f dB, p90 %+.1f (noise), beep threshold BLE %.1f dB, Wi-Fi %.1f dB (saved)\n",
                (unsigned long)t, cal_n, med, cal_p90, beep_thr, beep_thr * wifi_mul);
     }
     for (int i = 0; i < NDEV; i++)            /* drop the ignore-list devices let in for the calibration */

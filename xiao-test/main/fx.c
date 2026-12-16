@@ -29,7 +29,8 @@
 #define NLED       8
 #define TICK_MS    10
 #define STALE_MS   3000                         /* LEDs: target RSSI older than this = off */
-#define DIFF_STALE 2500                         /* buzzer: target diff older than this = silent */
+#define DIFF_STALE 6000                         /* buzzer: target diff older than this = silent. Was 2500: with hopping a
+                                                   Wi-Fi diff is often 2-4 s old, so "+8" on the screen gave no beep */
 #define LEDC_RES   LEDC_TIMER_10_BIT
 
 static rmt_channel_handle_t chan;

@@ -752,7 +752,8 @@ static const char HELP[] =
     "  ignore add <mac>|del <mac>|list|clear   ignore list (saved in flash)\n"
     "  macs                               probe-mode MAC table (lifetime of each address)\n"
     "  macs clear                         reset the table\n"
-    "  fx [mute] [bri 1-255] [range <rmin> <rmax>] [buz high|low] [test]   master LED bar + buzzer\n"
+    "  fx [mute] [loud|quiet] [quiet <1-100>] [pwm <Hz>] [bri 1-255] [range <rmin> <rmax>] [buz high|low] [log 0|1] [test]\n"
+    "                                     master LED bar + buzzer (fx log 1: F line per beep)\n"
     "  status | help | reboot\n";
 
 static void cmd_status(void)

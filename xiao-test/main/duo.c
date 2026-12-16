@@ -41,6 +41,7 @@
 #include "driver/uart.h"
 #include "driver/gpio.h"
 #include "esp_random.h"
+#include "nvs.h"
 #include "common.h"
 
 #define LINK_UART UART_NUM_1
@@ -68,6 +69,20 @@ static volatile float offset_db;
 static volatile bool want_clear, want_toggle, want_dump, want_learn, scan_on = true, hide_aps = true;
 static int learned = -1;
 static uint32_t learn_ms;
+/* sky calibration: point the master at the sky; every device is then off the reflector's beam, so the median
+ * master-slave difference = "nothing in front" reference (becomes offset_db) and its spread sets the beep threshold */
+#define CAL_MS     8000             /* at least... */
+#define CAL_MAX_MS 20000            /* ...and up to this until CAL_MIN samples */
+#define CAL_MIN    40
+#define CAL_DWELL_MS 1000
+static uint32_t ch_seen[14];         /* last Wi-Fi frame per channel, any device */
+#define CAL_MAX    600
+static volatile bool want_cal;
+static float beep_thr = 6.0f;           /* dB above the reference before the buzzer starts */
+static float cal_buf[CAL_MAX];
+static int cal_n, cal_state;            /* 0 never, 1 running, 2 ok, 3 failed */
+static uint32_t cal_t0, cal_done_ms;
+static float cal_p90;
 static volatile int want_mode = -1;
 static volatile int mirror = 1;
 static int mode;                        /* MODE_NORMAL / MODE_BLE */
@@ -79,15 +94,15 @@ int duo_mode(void) { return mode; }
 
 /* ======================= device table (master) ======================= */
 typedef struct {
-    uint8_t mac[6], kind, used, ap;     /* ap: sent beacons / probe responses / from-DS data = router, not a phone */
+    uint8_t mac[6], kind, used, ap, ign; /* ap: router (beacons, probe responses, from-DS data); ign: ignore list, kept only while calibrating */
     char name[17];
-    uint32_t last_ms, m_last;           /* any board / master only */
+    uint32_t last_ms, m_last, d_ms;     /* any board / master only / last diff */
     float m_avg, s_avg;
     int8_t mw[WBUF], sw[WBUF];
     uint8_t nm, ns;
     uint32_t m_t0, s_t0;
     float ys, yc;                       /* yaw of master samples, circular sum */
-    float d_last;
+    float d_last, d_avg;                /* last diff, EMA of the diffs */
     uint32_t pairs;
     uint16_t cnt_m, cnt_s;
     float bsum[NBIN];
@@ -146,7 +161,8 @@ static bool ci_has(const char *hay, const char *needle)
 
 static node_t *node_get(const uint8_t *mac, int kind, int rssi)
 {
-    if (xt_ignored(mac)) return NULL;  /* ignore list: our own phones, laptops, the router (`duo learn`) */
+    bool ig = xt_ignored(mac);          /* ignore list: our own phones, laptops, the router (`duo learn`) */
+    if (ig && cal_state != 1) return NULL;   /* ...but while calibrating every device is a useful reference */
     uint32_t t = now_ms();
     node_t *fr = NULL, *old = NULL, *weak = NULL;
     for (int i = 0; i < NDEV; i++) {
@@ -163,8 +179,9 @@ static node_t *node_get(const uint8_t *mac, int kind, int rssi)
     memcpy(n->mac, mac, 6);
     n->kind = kind;
     n->used = 1;
+    n->ign = ig;
     n->m_avg = n->s_avg = NAN;
-    n->d_last = NAN;
+    n->d_last = n->d_avg = NAN;
     n->last_ms = t;
     snprintf(n->name, sizeof(n->name), "%02x%02x%02x", mac[3], mac[4], mac[5]);
     return n;
@@ -218,8 +235,10 @@ static void pair_tick(uint32_t t)
         if (n->nm && n->ns) {
             float m = med_i8(n->mw, n->nm), sl = med_i8(n->sw, n->ns);
             float d = m - sl - offset_db;
+            n->d_ms = t;
+            if (cal_state == 1 && cal_n < CAL_MAX) cal_buf[cal_n++] = m - sl;
             float yaw = fmodf(atan2f(n->ys, n->yc) * 180.0f / (float)M_PI + 360.0f, 360.0f);
-            if (imu_present()) {
+            if (imu_present() && cal_state != 1 && !n->ign) {
                 int b = ((int)(yaw / 10.0f)) % NBIN;
                 if ((uint16_t)(s - n->bt[b]) > BIN_TTL_S) { n->bsum[b] = 0; n->bn[b] = 0; }
                 if (n->bn[b] >= 30) { n->bsum[b] /= 2; n->bn[b] /= 2; }
@@ -228,6 +247,7 @@ static void pair_tick(uint32_t t)
                 n->bt[b] = s;
             }
             n->d_last = d;
+            n->d_avg = isnan(n->d_avg) ? d : n->d_avg * 0.5f + d * 0.5f;
             n->pairs++;
             pairs_all_sec++;
             if (n == tgt) {
@@ -256,12 +276,23 @@ static node_t *pick_target(void)
     const char *bn = xt_ble_name();
     for (int i = 0; i < NDEV; i++) {          /* BLE: the named victim phone (blename, default OFIARA) first */
         node_t *n = &nodes[i];
-        if (n->used && kind == EV_BLE && n->kind == EV_BLE && t - n->last_ms < 10000 && ci_has(n->name, bn)) return n;
+        if (n->used && !n->ign && kind == EV_BLE && n->kind == EV_BLE && t - n->last_ms < 10000 && ci_has(n->name, bn)) return n;
     }
-    for (int i = 0; i < NDEV; i++) {          /* otherwise the strongest recent device of this kind */
+    /* otherwise: what the antenna points at = the highest recent diff (all diffs share the sky reference, so they
+     * compare); none fresh -> the strongest. Switch only for a clear gain (2 dB diff / 6 dB RSSI), so the screen,
+     * LEDs and buzzer don't jump between devices (a laptop burst used to grab the target: host sim 2026-12-16) */
+#define USABLE(n) ((n)->used && !(n)->ign && (n)->kind == kind && !(hide_aps && (n)->ap) && t - (n)->last_ms < 5000)
+#define FRESH(n) (USABLE(n) && (n)->d_ms && t - (n)->d_ms < 3000 && (n)->pairs >= 2 && !isnan((n)->d_avg))
+    for (int i = 0; i < NDEV; i++)
+        if (FRESH(&nodes[i]) && (!best || nodes[i].d_avg > best->d_avg)) best = &nodes[i];
+    if (best) return tgt && tgt != best && FRESH(tgt) && best->d_avg < tgt->d_avg + 2 ? tgt : best;
+    for (int i = 0; i < NDEV; i++) {
         node_t *n = &nodes[i];
-        if (n->used && n->kind == kind && !(hide_aps && n->ap) && t - n->last_ms < 5000 && !isnan(n->m_avg) && (!best || n->m_avg > best->m_avg)) best = n;
+        if (USABLE(n) && !isnan(n->m_avg) && (!best || n->m_avg > best->m_avg)) best = n;
     }
+    if (best && tgt && tgt != best && USABLE(tgt) && !isnan(tgt->m_avg) && best->m_avg < tgt->m_avg + 6) return tgt;
+#undef USABLE
+#undef FRESH
     return best;
 }
 
@@ -274,11 +305,18 @@ static void build_view(uint32_t t)
     v.mirror = mirror;
     v.ch = xt_channel();
     v.learned = learned;
+    v.thr = beep_thr;
+    v.offset = offset_db;
+    v.cal_state = cal_state;
+    v.cal_n = cal_n;
+    v.cal_left_ms = cal_state == 1 ? (int)((cal_n < CAL_MIN ? CAL_MAX_MS : CAL_MS) - (t - cal_t0)) : 0;
+    if (v.cal_left_ms < 0) v.cal_left_ms = 0;
+    v.cal_ago_ms = cal_done_ms ? (int)(t - cal_done_ms) : -1;
     v.learn_ago_ms = learned < 0 ? -1 : (int)(t - learn_ms);
     for (int i = 0; i < NDEV; i++) {
         node_t *n = &nodes[i];
         if (!n->used || t - n->last_ms > 30000) continue;
-        if (hide_aps && n->ap && n != tgt) continue;
+        if (n->ign || (hide_aps && n->ap && n != tgt)) continue;
         if (n->kind == EV_WIFI) v.n_wifi++; else v.n_ble++;
         if (n->kind == EV_BLE && t - n->last_ms < 10000) v.ble_recent++;
         bool show = mode == MODE_BLE ? n->kind == EV_BLE : true;
@@ -298,8 +336,10 @@ static void build_view(uint32_t t)
         strlcpy(v.tgt_name, tgt->name, sizeof(v.tgt_name));
         v.m = tgt->m_avg;
         v.m_age = tgt->m_last ? t - tgt->m_last : 999999;
+        v.d_age = tgt->d_ms ? t - tgt->d_ms : 999999;
+        v.tgt_id = ((uint32_t)tgt->mac[2] << 24 | (uint32_t)tgt->mac[3] << 16 | tgt->mac[4] << 8 | tgt->mac[5]) ^ tgt->kind;
         v.s = tgt->s_avg;
-        v.diff = tgt->d_last;
+        v.diff = tgt->d_avg;
         uint16_t s = now_s();
         for (int b = 0; b < NBIN; b++)
             if (tgt->bn[b] && (uint16_t)(s - tgt->bt[b]) <= BIN_TTL_S) v.prof[b] = tgt->bsum[b] / tgt->bn[b];
@@ -394,10 +434,18 @@ static void master_hop(uint32_t t)
 {
     static uint32_t t_hop;
     static int k, other = 13;
-    if (mode != MODE_NORMAL || t - t_hop < DWELL_MS) return;
+    static int cal_k;
+    if (mode != MODE_NORMAL || t - t_hop < (cal_state == 1 ? CAL_DWELL_MS : DWELL_MS)) return;
     t_hop = t;
-    int tc = xt_target_ch(), ch;
-    if (!scan_on && tc) ch = tc;
+    int tc = xt_target_ch(), ch = 0;
+    if (cal_state == 1) {                     /* calibrating: only busy channels, long dwell = many pairs */
+        for (int i = 0; i < 13 && !ch; i++) {
+            int c = (cal_k++ % 13) + 1;
+            if (ch_seen[c] && t - ch_seen[c] < 60000) ch = c;
+        }
+    }
+    if (ch) ;
+    else if (!scan_on && tc) ch = tc;
     else if (tc && (k++ % 2) == 0) ch = tc;
     else {
         other = other % 13 + 1;
@@ -419,7 +467,7 @@ static void master_second(uint32_t t)
         int k = 0, full = 0;
         for (int i = 0; i < NDEV; i++) {
             node_t *n = &nodes[i];
-            if (!n->used || t - n->last_ms > 30000) continue;
+            if (!n->used || n->ign || t - n->last_ms > 30000) continue;
             if (has_hs && n->kind == EV_WIFI && !memcmp(n->mac, hs, 6)) continue;     /* never the test targets */
             if (n->kind == EV_BLE && bn[0] && ci_has(n->name, bn)) continue;
             if (xt_ignore_add(n->mac)) k++; else full++;
@@ -491,7 +539,11 @@ void duo_wifi(const ev_t *e)
     if (duo_role == ROLE_NONE) return;
     if ((e->fc1 & 0x08) || (e->a2[0] & 0x01)) return;      /* retries, multicast transmitter */
     if (((e->fc0 >> 2) & 3) == 1) return;                 /* control frames */
-    if (duo_role == ROLE_MASTER) { master_wifi(e); return; }
+    if (duo_role == ROLE_MASTER) {
+        if (e->ch >= 1 && e->ch <= 13) ch_seen[e->ch] = now_ms();
+        master_wifi(e);
+        return;
+    }
     sl_w++;
     if (e->rssi < -95) return;
     link_send("W,%02x%02x%02x%02x%02x%02x,%d", e->a2[0], e->a2[1], e->a2[2], e->a2[3], e->a2[4], e->a2[5], e->rssi);
@@ -515,6 +567,7 @@ void duo_ble(const ev_t *e, const char *name)
 
 void duo_button(void) { want_toggle = true; }
 void duo_learn(void) { want_learn = true; }
+void duo_calibrate(void) { want_cal = true; }
 
 static void rx_line(char *l)
 {
@@ -526,6 +579,61 @@ static void rx_line(char *l)
     *star = 0;
     if (duo_role == ROLE_MASTER) master_rx(l);
     else slave_rx(l);
+}
+
+static void cal_save(void)
+{
+    nvs_handle_t h;
+    float b[2] = {offset_db, beep_thr};
+    if (nvs_open("xt", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_blob(h, "cal", b, sizeof(b));
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+static void cal_load(void)
+{
+    nvs_handle_t h;
+    float b[2];
+    size_t sz = sizeof(b);
+    if (nvs_open("xt", NVS_READONLY, &h) != ESP_OK) return;
+    if (nvs_get_blob(h, "cal", b, &sz) == ESP_OK && sz == sizeof(b) && isfinite(b[0]) && isfinite(b[1])) {
+        offset_db = b[0];
+        beep_thr = b[1];
+        printf("I,%lu,duo: calibration loaded: reference %+.1f dB, beep threshold %.1f dB\n", (unsigned long)now_ms(), b[0], b[1]);
+    }
+    nvs_close(h);
+}
+
+static void cal_poll(uint32_t t)
+{
+    if (want_cal) {
+        want_cal = false;
+        cal_state = 1;
+        cal_n = 0;
+        cal_t0 = t;
+        printf("I,%lu,duo: calibration started: point the antenna at the sky for %d s\n", (unsigned long)t, CAL_MS / 1000);
+    }
+    if (cal_state != 1 || t - cal_t0 < CAL_MS || (cal_n < CAL_MIN && t - cal_t0 < CAL_MAX_MS)) return;
+    cal_done_ms = t;
+    if (cal_n < 15) {
+        cal_state = 3;
+        printf("I,%lu,duo: calibration FAILED: only %d samples (no devices heard by both boards), old values kept\n", (unsigned long)t, cal_n);
+    } else {
+        qsort(cal_buf, cal_n, sizeof(float), cmp_f);
+        float med = cal_buf[cal_n / 2];
+        cal_p90 = cal_buf[cal_n * 9 / 10];
+        float thr = cal_p90 - med + 3.0f;      /* the noisy upper tail of "nothing in front" + 3 dB margin */
+        offset_db = med;
+        beep_thr = thr < 4 ? 4 : thr > 15 ? 15 : thr;
+        cal_state = 2;
+        cal_save();
+        want_clear = true;                    /* direction bins were built with the old reference */
+        printf("I,%lu,duo: calibration OK: %d samples, reference %+.1f dB, p90 %+.1f, beep threshold %.1f dB (saved)\n",
+               (unsigned long)t, cal_n, med, cal_p90, beep_thr);
+    }
+    for (int i = 0; i < NDEV; i++)            /* drop the ignore-list devices let in for the calibration */
+        if (nodes[i].used && nodes[i].ign) { if (&nodes[i] == tgt) tgt = NULL; nodes[i].used = 0; }
 }
 
 void duo_poll(uint32_t t)
@@ -547,6 +655,7 @@ void duo_poll(uint32_t t)
         if (want_toggle) { want_toggle = false; set_mode(mode == MODE_BLE ? MODE_NORMAL : MODE_BLE); }
         if (want_mode >= 0) { set_mode(want_mode); want_mode = -1; }
         master_hop(t);
+        cal_poll(t);
         static uint32_t t_pair;
         if (t - t_pair >= PAIR_MS) { t_pair = t; pair_tick(t); build_view(t); }
     }
@@ -566,16 +675,18 @@ void duo_cmd(int argc, char **argv)
         return;
     }
     if (!strcmp(argv[1], "v") && argc > 2) dv = atoi(argv[2]);
-    else if (!strcmp(argv[1], "offset") && argc > 2) offset_db = atof(argv[2]);
+    else if (!strcmp(argv[1], "offset") && argc > 2) { offset_db = atof(argv[2]); cal_save(); }
     else if (!strcmp(argv[1], "clear")) want_clear = true;
     else if (!strcmp(argv[1], "mirror")) mirror = -mirror;
     else if (!strcmp(argv[1], "dev")) { want_dump = true; return; }
     else if (!strcmp(argv[1], "scan") && argc > 2) scan_on = !strcmp(argv[2], "on");
     else if (!strcmp(argv[1], "learn")) { want_learn = true; return; }
+    else if (!strcmp(argv[1], "cal")) { want_cal = true; return; }
+    else if (!strcmp(argv[1], "thr") && argc > 2) { beep_thr = atof(argv[2]); cal_save(); }
     else if (!strcmp(argv[1], "aps") && argc > 2) hide_aps = strcmp(argv[2], "show") != 0;
     else if (!strcmp(argv[1], "mode") && argc > 2) { want_mode = !strcmp(argv[2], "ble") ? MODE_BLE : MODE_NORMAL; return; }
-    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal] [learn] [aps hide|show]\n"); return; }
-    printf("I,%lu,duo v=%d offset=%.1f mirror=%d scan=%d aps=%s\n", (unsigned long)now_ms(), dv, offset_db, mirror, scan_on, hide_aps ? "hide" : "show");
+    else { printf("E,duo [v 0|1] [offset <dB>] [clear] [mirror] [dev] [scan on|off] [mode ble|normal] [learn] [cal] [thr <dB>] [aps hide|show]\n"); return; }
+    printf("I,%lu,duo v=%d offset=%.1f thr=%.1f mirror=%d scan=%d aps=%s\n", (unsigned long)now_ms(), dv, offset_db, beep_thr, mirror, scan_on, hide_aps ? "hide" : "show");
 }
 
 void duo_init(void)
@@ -591,6 +702,7 @@ void duo_init(void)
         return;
     }
     gpio_pullup_en(LINK_RX);
+    if (duo_role == ROLE_MASTER) cal_load();
     printf("I,%lu,duo: role %s, link UART D6 TX / D7 RX %d baud\n", (unsigned long)now_ms(), duo_role_name(), LINK_BAUD);
     if (duo_role == ROLE_MASTER)
         printf("# D,ms,kind,name,m_med,s_med,diff,yaw\n"
